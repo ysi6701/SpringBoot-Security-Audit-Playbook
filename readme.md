@@ -383,6 +383,15 @@ sky-take-out-main
 
 ### 3.3 认证与权限机制（登录接口 + 权限控制代码）
 
+在分析认证与权限机制时，首先需要明确两个核心问题：
+- 该机制能够提供哪些安全保障？
+- 该机制在何种前提下才能实现这些安全保障？
+
+反之，我们可以发现，出现漏洞的情况无非：
+- 对 JWT 功能的误解，将其用于无法提供保护的场景；
+- 未正确遵循 JWT 的使用条件，导致其安全保障失效。
+
+
 
 #### 3.3.1 JWT
 
@@ -710,12 +719,267 @@ public String generateToken(String username, List<String> roles) {
 总结来说，JWT 的安全性不仅依赖于签名算法，还取决于设计的隔离与吊销策略。缺乏这些措施，将导致 token 被错误使用或权限越权。
 
 
-3.3.2 cookie / sessionid
+#### 3.3.2 cookie / sessionid
 
 
 3.3.3 shiro
 
 3.3.4 just password??
+
+
+#### 3.3.5 OAuth2
+
+另一种非常常见的认证方式，是借助 OAuth2 实现第三方登录。比如，小明要登录网站 A，网站 A 除了支持验证码登录、账号密码登录之外，还支持微信、QQ 等第三方登录。
+
+>需要注意OAuth2不只是可以用在第三方登录认证上，这里只是列举一个常见的，好理解的例子。同时也贴合我们这一章的主题，认证和权限机制。
+
+如果研究这一部分的安全问题，就需要先弄清楚：用户扫一个码，或者点击“允许登录”之后，到底发生了哪些动作？
+
+* 小明在网站 A 的客户端页面上，选择“微信登录”，随后跳转到微信的授权页面完成认证与授权（现在通常是手机扫码，或者在电脑端已登录微信时直接点击确认）。
+* 微信的授权服务器在用户确认授权后，会把一个 `code`（授权码）返回给网站 A 的后端服务器（严格来说，通常不是返回给前端，而是通过浏览器重定向携带给后端）。
+* 网站 A 的后端服务器拿着这个 `code`，向微信的授权服务器请求兑换 `access token`。
+* 获得 `access token` 后，网站 A 的后端服务器便可以访问微信的资源服务器，例如获取小明的昵称、头像、OpenID 等信息。
+* 拿到这些信息后，尤其是 `OpenID`（用户在当前应用下的唯一标识），网站 A 就能够确认“当前登录的确实是小明”，并完成第三方身份绑定与登录。
+* 接下来，为了维持登录状态，网站 A 通常会再向小明签发自己的登录凭证，例如 Session Cookie 或 JWT。
+* 之后，小明继续访问网站 A 的服务时，实际使用的是网站 A 自己签发的 JWT 或 Cookie 进行认证，而不是之前 OAuth 流程中的 `code` 或 `access token`。
+
+
+基于这个原理，我们其实就可以开始分析，OAuth2会出现怎样的误用和错用了。
+这种分析其实也是有技巧的，很多安全机制出现误用和错误主要有几个原因：
+- 不理解安全基础：弱密钥，乱存不应该存的东西如`code`，`access token`等
+- 误解了组件地功能：常见的，把认证和授权不分等
+- 惰性或省略步骤：比如，只接收不验签，不验证有效期等。
+- 过度自定义或者修改规范：不遵循JWT或RFC规范地自定义
+
+PS：其实成熟的安全机制和密码学是差不多的，很多时候不建议开发人员自己乱来，应该遵守已有的规范，一步不差
+
+然后，我们在代码之中来看看问题怎么发生的。注意严格来说是安全逻辑的问题，因此不会给出全量代码，只会给出关键点。
+
+##### 第一关：不校验state
+```java
+@RestController
+@RequestMapping("/auth/wechat")
+public class WechatCallbackController {
+
+    @GetMapping("/callback")
+    public Map<String, Object> callback(@RequestParam("code") String code,
+                                        @RequestParam(value = "state", required = false) String state) {
+        // 错误：完全不校验 state
+        String accessToken = wechatService.exchangeCodeForToken(code);
+        WechatUser user = wechatService.fetchUser(accessToken);
+
+        String jwt = jwtService.issue(user.getOpenid());
+        return Map.of("token", jwt);
+    }
+}
+```
+
+这个`state`是什么东西？
+
+我们观察一下，这是随机选择的几个网站，在点到用微信或者QQ认证时的url，我们发现其中都有state这个参数
+```
+https://open.weixin.qq.com/connect/qrconnect?appid=wx8e303c65066b0f92&redirect_uri=http%3A%2F%2Fwww.wh111.com%2Fe%2Fmemberconnect%2Fwxpclogin%2Floginend.php&response_type=code&scope=snsapi_login&state=088c6c064671d292bfb51cb4bcf8376f#wechat_redirect
+
+
+https://graph.qq.com/oauth2.0/show?which=Login&display=pc&client_id=100270989&response_type=code&redirect_uri=https%3A%2F%2Fpassport.csdn.net%2Faccount%2Flogin%3FpcAuthType%3Dqq%26newAuth%3Dtrue%26state%3Dtest
+
+https://open.weixin.qq.com/connect/qrconnect?appid=wx92fa7ab65bef7873&redirect_uri=https%3A%2F%2Fwebapi.gongzicp.com%2Findex%2Fredirect%3Fcp_url%3Dhttps%253A%252F%252Fwww.gongzicp.com%252Flogin%252FthirdServiceLogin&response_type=code&scope=snsapi_login&state=cp#wechat_redirect
+
+
+https://open.weixin.qq.com/connect/qrconnect?response_type=code&appid=wxe76f3cc81db632e4&redirect_uri=https%3A%2F%2Fmy.jjwxc.net%2Fbackend%2Flogin%2Fweixin%2Fcallback.php&scope=snsapi_login
+
+https://api.weibo.com/oauth2/authorize?response_type=code&client_id=3023520088&redirect_uri=https://gw-c.nowcoder.com/api/sparta/login/oauth/callback/weibo%3Fsource=3&state=9de9765c161c4461949201f1f40b9b24&scope=follow_app_official_microblog###
+
+
+https://open.weixin.qq.com/connect/qrconnect?appid=wxafc256bf83583323&redirect_uri=https%3A%2F%2Fpassport.bilibili.com%2Fpc%2Fpassport%2FsnsLogin%3Fcsrf_state%3Ddec681105d9af51dc3b873ff67f6fdb0%26sns_platform%3Dwechat%26source%3Dmain-fe-header%26go_url%3Dhttps%253A%252F%252Fwww.bilibili.com%252F&response_type=code&scope=snsapi_login&state=authorize#wechat_redirect
+```
+
+具体的作用就是，用户在访问我的网站，请求第三方认证的时候，我的网站生成一个random的state码，存在我的session或者数据库（通常时redis）中，然后微信回调时，会把这个state带回来。然后我验证这个state，证明，嗯这个确实是我这个网站发出的认证请求。
+
+那么不校验state会有什么问题？
+
+比如，当我们已经完成了找授权服务器要授权码code的部分，我们构造这样一个请求，引诱用户去点击
+```
+https://victim-app.com/auth/wechat/callback?code=CODE_ATTACKER
+```
+这个时候，用户拿着攻击者的授权码，实际上登录了攻击者的账号。如果用户在这个账户上执行一些敏感操作，比如上传某些信息，输入密码等等，会导致 信息泄露、操作滥用、信任破坏。
+甚至一些更不严格的情况之下，可以诱导用户，把自己的手机号绑定到攻击者提供的微信号之上。
+
+于是发送了一次CSRF。
+
+那我们接下来讨论两个问题：
+- 这种CSRF，我们常见的CSRF防护机制是否能够防护？
+- 我上面提供的三个URL，存在什么问题？
+
+⭐对于第一个问题，一些同学可能会认为，CSRF嘛，其实有很多机制可以防护，比如SameSite Cookie,CSRF Token,Referer/Origin 校验。似乎OAuth2不做校验，问题也不大……？
+
+我们分析一下，上述的机制究竟做了什么，上面的三个机制，其实都是在已经完成了登录的情况下进行防护的。
+但是像OAuth2常见下，用户正在完成登录这个动作。
+
+- SameSite Cookie？一方面我还没有登录，一般来说没有认证的那种Cookie，无从携带Cookie。另一方面OAuth2回调请求通常是GET请求，大部分浏览器在 SameSite=Lax 下允许顶级导航 GET 请求携带 cookie。回调本质是 第三方重定向，而非跨站表单提交，因此 SameSite 对防止 OAuth2 CSRF 作用有限。
+
+- 校验CSRF Token？我都没有登录，哪里来的CSRF token？
+
+- 校验Referer/Origin ，OAuth2 回调来源是微信授权服务器（如 open.weixin.qq.com）或浏览器不发送 Referer。这不等于传统 CSRF 的“陌生第三方网站”，所以通过 Origin/Referer 校验也无法判断攻击者构造的恶意回调。
+
+
+于是很遗憾的是，这一个地方不能够通过传统的CSRF防护机制进行防护。只能够利用state进行防护。
+
+⭐对于第二个问题，当我们理解了上面的原理，你发现哪些url有问题？
+- 第二条，`state=test`，显然是一个静态或固定值，很显然state作为一个验证功能的字段，不应该是一个可以被猜测和推断，甚至固定下来的静态值。这意味着任何人都可以伪造请求登录。（test，显然是开发测试时为了方便设置的值，竟然被上线了……）
+- 第三条，同样的问题，固定的`state=cp`。此外，这条 URL 还存在多重重定向，使攻击面进一步放大，增加被滥用的可能性。
+- 第四条，就更加优秀了，直接没有`state`参数了，有两种可能，一是自己实现了一个状态认证（比如放在session里面，临时缓存了一个ticket；二是直接就裸奔，没有用`state`。前者不推荐，理论上在实现正确的情况下，也能够安全，但实际上容易实现出问题来。另外，按这个网站的调性，我感觉是后者的可能更大一点。
+
+像这个问题，小站的正确率不是很高，稍微大一点的平台，自身有明确研发部门的平台会好点。平时做登录的时候，可以关注一下这个方面的问题，感受一下。另外不是这一条url会出问题，而是后面回调（callback）会出问题
+
+>免责声明:此处的 URL 分析仅用于计算机科学教学、网络安全研究及防御性编程学习。未经授权，请勿将分析中提及的漏洞利用方式应用于任何目标系统。使用者因不当使用造成的任何直接或间接后果，由使用者自行承担。
+
+
+
+##### 第二关：token的管理问题
+
+
+这个问题本质上仍然属于**安全逻辑设计**的一部分，其中一条主线就是 **token 生命周期与凭证管理**。
+
+在 OAuth 2.0 中，客户端服务器拿授权码 `code` 去授权服务器的 token endpoint 换 token 时，通常会获得 `access_token`，有时还会额外获得 `refresh_token`。其中，`refresh_token` 是否发放是**授权服务器决定的可选能力**，不是客户端自行决定的；如果发放了，客户端就可以在 `access_token` 失效或过期后，再去换取新的 `access_token`。
+
+这些 token 的有效期通常也由授权服务器控制。`access_token` 的生命周期通常会通过 `expires_in` 等字段返回给客户端。生命周期既不能短到频繁掉线、影响可用性，也不能长到失控，增加泄露后的风险窗口。
+
+
+根据不同的角色，在OAuth2之中代码审计的重点其实也不尽相同
+
+1. 客户端服务器需要关注的安全问题（最为常见的情景）
+
+客户端服务器的核心职责，是**正确使用并妥善保管 token**。
+
+需要关注的点比如：
+
+* 正确记录 `access_token` 的过期时间，并在接近过期时决定是否刷新。
+* 如果拿到了 `refresh_token`，要支持使用它向授权服务器自动换取新的 `access_token`；如果授权服务器没有提供 `refresh_token`，那么 `access_token` 过期后就只能让用户重新登录。
+* 妥善保管 `access_token` 和 `refresh_token`，尤其是 `refresh_token`。因为 bearer token 一旦泄露，持有者即可使用它，OAuth 明确要求此类 token 在**存储和传输中都应避免泄露**。
+* 如果授权服务器启用了 **refresh token rotation**，客户端在刷新成功后必须保存新的 `refresh_token`，不能继续使用旧的。当前最佳实践明确推荐对 refresh token 设置过期、失活和轮换机制。
+* 尽量不要把 `refresh_token` 直接暴露给前端浏览器，更稳妥的做法通常是由后端安全保存并代管刷新流程。
+* 刷新失败时要区分：是 token 真失效、用户撤销授权，还是系统异常；不能把所有失败都粗暴等同为“重新登录”。
+
+
+2. 授权服务器需要关注的安全问题
+
+授权服务器的职责，是**决定发什么 token、发多久、如何撤销、如何防滥用**。
+
+需要关注的点：
+
+* 是否发放 `refresh_token`，以及给什么类型的客户端发放。
+* `access_token` 与 `refresh_token` 的生命周期设计。
+* 对 `refresh_token` 做绑定、过期、失活控制和轮换，必要时设置 inactivity timeout 和最大存活时间。OAuth 当前最佳实践明确建议 refresh token 应具备过期和失活控制。
+* 提供 token revocation 能力，用于撤销 `access_token` 或 `refresh_token`。
+* 校验客户端身份，防止 `refresh_token` 被其他客户端冒用。OAuth 2.0 规范要求在可以认证客户端身份时，授权服务器应验证 refresh token 与客户端之间的绑定关系。
+
+
+3. 资源服务器需要关注的安全问题
+
+资源服务器的职责，是**不要盲信 access token，而要正确验证它当前是否还能用、能访问什么资源**。
+
+需要关注的点：
+
+* 验证 token 是否仍然有效，而不是只要拿到字符串就直接放行。
+* 验证 token 的权限边界，例如 `scope`、`audience`、`issuer`、过期时间等。
+* 对于 opaque token，或者需要更强实时性的场景，可以通过 token introspection 去询问授权服务器当前 token 是否仍为 `active`。RFC 7662 就是为此定义的。
+* 资源服务器应只接受 `access_token` 来访问资源，而不应接受 `refresh_token` 直接调用业务接口。
+* 如果资源服务器本身也是自家系统的一部分，就必须避免“过期 token 仍然放行”这类典型鉴权错误。
+
+
+
+##### 第三关：没有区分OAuth2提供商
+
+```java
+// 发起登录
+@GetMapping("/oauth/login/{provider}")
+public void login(@PathVariable String provider,
+                  HttpServletResponse response,
+                  HttpSession session) throws IOException {
+    String state = UUID.randomUUID().toString();
+
+    // 只保存 state，没有保存“本次授权选的是哪个 provider / issuer”
+    session.setAttribute("oauth_state", state);
+
+    OAuthClient client = clientRegistry.get(provider);
+    response.sendRedirect(client.buildAuthorizeUrl(state));
+}
+
+// 统一回调
+@GetMapping("/oauth/callback")
+public Map<String, Object> callback(@RequestParam("code") String code,
+                                    @RequestParam("state") String state,
+                                    @RequestParam(value = "provider", required = false) String provider,
+                                    HttpSession session) {
+
+    String expectedState = (String) session.getAttribute("oauth_state");
+    if (!Objects.equals(expectedState, state)) {
+        throw new SecurityException("invalid state");
+    }
+
+    // 漏洞点：
+    // 1) 没有从服务端会话中取“本次原本发往哪个 provider / issuer”
+    // 2) 反而信任回调参数里的 provider，或者走默认值
+    OAuthClient client = clientRegistry.getOrDefault(provider, clientRegistry.get("wechat"));
+
+    // 结果：code 会被送到“当前选中的” token endpoint，
+    // 而不是“最初发起授权的”那个授权服务器对应的 token endpoint
+    TokenResponse token = client.exchangeCode(code);
+    OAuthUser user = client.fetchUser(token.accessToken());
+
+    String jwt = jwtService.issue(user.getSubject());
+    return Map.of("token", jwt);
+}
+```
+
+这可能导致的一个问题就是，我们可以拿着wechat的code，去找GitHub换access token，而很显然这个兑换通常会失败，导致无法登录。
+那这个问题严重吗？
+
+一般来说，比如我这个网站固定了比如说只允许用QQ，WeChat，微博登录。这种问题，通常只会导致有些时候登录失败。换个说法是，测试工程师应该会先发现这个`bug`。
+
+如果说完全没有安全问题也不一定。
+
+当客户端同时对接多个授权服务器，且其中至少有一个授权服务器恶意、被攻陷，或者客户端接受了攻击者控制的注册/元数据时，未校验 issuer/provider 的实现可能使客户端把授权凭证或后续请求发往错误端点，从而形成真正的 mix-up 安全风险。
+
+但如上面说的样子，这种情况发生的场景非常严苛，罕见。我感觉有些时候，可能会出现在一些自定义的统一认证登录这种场景下。总之不是一个容易发生的攻击。且有可能会先被测开找出来修掉。
+
+这属于，看见了必须要修，但是未必是我们先找到的问题。
+
+
+PS：题外话，关于架构设计，我们其实可以分析一下，利用OAuth2做第三方认证，这个设计背后的信任假设是什么。
+
+目前大部分平台在注册环节的核心要求，还是需要妥善管理账号——也就是说，不能允许出现大量来源不明的“黑账号”。
+
+那么，为什么很多平台认为通过微信或QQ进行第三方验证注册，可以缓解这一问题呢？其信任基础是什么？
+
+可以理解为，平台默认的假设是：微信和QQ可以妥善管理账号。因此，逻辑链条大致如下：
+
+```
+微信/QQ能够妥善管理注册接口 
+→ 不会出现大量黑微信号/QQ号 
+→ 我的平台基于微信/QQ号进行验证 
+→ 可以避免大量黑账号出现 
+→ 我可以借助微信和QQ现有的安全管理，以较低成本治理账号
+```
+
+听起来这个假设合乎周礼，而且还能节约成本，看起来是一件美事。但这个假设真的可靠吗？
+
+通常情况下，它并不完全可靠。截止目前，微信号和QQ号的买卖甚至可以在淘宝等平台半公开进行。
+
+一个容易理解的类比是：很多平台使用手机号来验证和绑定身份。由于政策和法律原因，手机号的管理相比QQ和微信要严格得多，但仍然存在大规模的手机号交易。这就说明，上述逻辑链条的第二步——“不会出现大量黑号”—就是值得怀疑的。
+
+因此，很多平台的做法是：允许用户通过微信或QQ快速登录，但仍要求绑定手机号——双重验证，看起来安全了些。但题外话是，这依旧不能完全保障安全。
+
+遗憾的是，根据我们对黑产的认知，电话卡号作为身份验证手段，其实已经变得相当脆弱。在校验不严格的情况下，完全可以通过线上接码平台完成短信验证，而且成本非常低廉。因此，很多平台不得不增加更多认证手段，例如一些云服务平台会加入更严格的身份认证、生物信息认证，甚至支付宝认证（显然是阿里体系）等。
+
+当然，在面试时回答问题，可以这样回答，但也不要这样回答。
+
+“安全是一个成本部门”大多数公司如此认为，包括一些很知名的公司也是如此。一些公司no care比如水军号，甚至其他不太合法的账号，甚至为了业务增长，默许纵容这样的账号存在。
+
+这存在一个业务增长和安全平衡的问题。甚至很多时候并不是平衡，而是业务增长远远重要于安全问题。安全问题在很多公司在出事前，只服务于一个主题：合规，不被罚。
+
+因此，可以回答原理和逻辑，但是也要说明和业务之间的平衡和取舍，至少听起来像服务于合规。安全和业务的关系，有些时候就像数学和工程的关系一样。
 
 
 ### 3.4 数据库与数据安全（DAO层 / Mapper / Repository）
