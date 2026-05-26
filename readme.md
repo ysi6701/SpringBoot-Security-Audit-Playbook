@@ -719,7 +719,378 @@ public String generateToken(String username, List<String> roles) {
 总结来说，JWT 的安全性不仅依赖于签名算法，还取决于设计的隔离与吊销策略。缺乏这些措施，将导致 token 被错误使用或权限越权。
 
 
-#### 3.3.2 cookie / sessionid
+#### 3.3.2 Cookie / SessionId
+
+在讨论这个问题之前，我们先区分一下Cookie和SessionID
+
+Cookie本身更像是一种机制，是浏览器帮网站保存的一小段数据。
+网站返回响应时，可以让浏览器记住一些信息，之后浏览器再访问这个网站时，会把这些信息带回去。
+
+常常被用于，比如：
+- 记住登录状态
+- 记住语言/主题/购物车
+- 做统计/追踪
+
+可以理解为，我们交给浏览器一张小纸条，后面浏览器再次访问我们的网站时，会将这张小纸条**自动**地带回来。
+
+SessionID，则通常指的是可以存在Cookies里面的一个值（也就是说放其他方面的值也可以）。专门用来标识“这次登录的是谁/这个会话是谁”。
+
+即SessionID属于时Cookies里面可以装的一个内容。例如
+```
+Cookie: sessionid=abc123xyz
+```
+在具体的登录流程之中发送了什么？
+- 你输入用户名密码登录
+- 服务器验证成功
+- 服务器创建一条 session 记录
+- 服务器把这个 session 的编号发给浏览器，例如：
+```
+Set-Cookie: sessionid=abc123xyz; HttpOnly; Secure
+```
+- 浏览器保存这个 Cookie
+- 以后每次请求，浏览器都会自动带上：
+```
+Cookie: sessionid=abc123xyz
+```
+- 服务器根据这个 sessionid 认出你是谁
+
+以一个简单的例子看看，登录状态靠Session如何保存
+
+##### 示例1：不适用spring security实现
+首先，我们常说的http-only和same-site的配置通常是在application.yaml之中配置的，如果配置之中没有，可能需要全局搜索一下有没有，如果还没有的话，那可能就是一个问题了。
+```yaml
+server:
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        name: JSESSIONID
+        http-only: true
+        secure: true
+        same-site: lax
+```
+>具体含义：
+>- http-only: true：前端 JS 不能直接读取 Session Cookie，降低被 XSS 直接偷走的风险。
+>- secure: true：只允许 HTTPS 发送 Cookie，生产必须这样。
+>- same-site: lax：减轻跨站请求自动带 Cookie 的风险。
+
+然后看WebConfig，在这个故事里面，WebConfig负责干的事情就是注册拦截器。
+而这个拦截器为我们做两件事：
+- 需要登录的接口，检查 Session
+- 对会修改状态的请求，检查 CSRF Token
+```java
+@Configuration
+public class WebConfig implements WebMvcConfigurer {
+
+    public static final String SESSION_USER_ID = "LOGIN_USER_ID";
+    public static final String SESSION_USERNAME = "LOGIN_USERNAME";
+    public static final String SESSION_ROLE = "LOGIN_ROLE";
+    public static final String SESSION_CSRF_TOKEN = "CSRF_TOKEN";
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(new AuthInterceptor())
+                .addPathPatterns("/api/**")
+                .excludePathPatterns(
+                        "/api/auth/login",
+                        "/api/auth/logout"   // logout 可按需要决定是否也校验 csrf
+                );
+    }
+
+    static class AuthInterceptor implements HandlerInterceptor {
+
+        @Override
+        public boolean preHandle(HttpServletRequest request,
+                                 HttpServletResponse response,
+                                 Object handler) throws Exception {
+
+            HttpSession session = request.getSession(false);
+            if (session == null || session.getAttribute(SESSION_USER_ID) == null) {
+                writeJson(response, 401, "{\"error\":\"UNAUTHORIZED\"}");
+                return false;
+            }
+
+            if (requiresCsrfCheck(request)) {
+                String tokenInSession = (String) session.getAttribute(SESSION_CSRF_TOKEN);
+                String tokenInHeader = request.getHeader("X-CSRF-Token");
+
+                if (tokenInSession == null || !tokenInSession.equals(tokenInHeader)) {
+                    writeJson(response, 403, "{\"error\":\"CSRF_TOKEN_INVALID\"}");
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private boolean requiresCsrfCheck(HttpServletRequest request) {
+            String method = request.getMethod();
+            return HttpMethod.POST.matches(method)
+                    || HttpMethod.PUT.matches(method)
+                    || HttpMethod.PATCH.matches(method)
+                    || HttpMethod.DELETE.matches(method);
+        }
+
+        private void writeJson(HttpServletResponse response, int status, String body) throws Exception {
+            response.setStatus(status);
+            response.setContentType("application/json;charset=UTF-8");
+            response.getWriter().write(body);
+        }
+    }
+}
+```
+
+AuthController，这个类里直接写一个仿真的用户登录逻辑，里面有用户的登录和登出逻辑
+```java
+@PostMapping("/login")
+public Result login(HttpServletRequest request) {
+
+    // 1. 登录校验
+    User user = authService.login(username, password);
+
+    // 2. 防 Session Fixation
+    request.changeSessionId();
+
+    // 3. 获取 Session
+    HttpSession session = request.getSession();
+
+    // 4. Session 只存用户ID
+    session.setAttribute(WebConfig.SESSION_USER_ID, user.getId());
+
+    return Result.success();
+}
+```
+
+**关键点一**:登录成功后立即更换 SessionID，防 Session Fixation
+
+嗯，什么是Session Fixation？有什么问题吗？再登陆后不改变SessionID的情况下，代码的逻辑就是，用户带着自己的游客SessionID登入，然后服务器不新生成SessionID，只是把这个SessionID从标记为游客改为标记成登录后的用户。
+
+这意味着，如果我们的攻击者，事先拥有了一个SessionID，并以恶意URL，XSS，提前写Cookies等方式，塞给了用户，于是此时用户浏览器的Cookies就变成了攻击者提供的SessionID。
+
+后面，用户进行了登录，将这个原本是有游客状态的SessionID变成了合法用户的。此时持有该SessionID的攻击，也能够用该用户的身份登录网站了。
+
+而如果用户在登录之后，再产生一个新的SessionID，就可以避免这种SessionID被固定的风险。
+
+**关键点二**:SessionID里面尽量放轻量级的，可信的，不敏感的东西。
+
+通常操作是，只放一个用户ID。
+
+```java
+session.setAttribute(WebConfig.SESSION_USER_ID, DEMO_USER_ID); 
+session.setAttribute(WebConfig.SESSION_USERNAME, DEMO_USERNAME); 
+session.setAttribute(WebConfig.SESSION_ROLE, DEMO_ROLE);
+```
+像这个例子里面，放一堆东西，甚至放ROLE，就是一个反面教材。
+一方面增大了开销，另一方面造成了一个后续的风险，比如后端如果信任sessionID里面的role，而不是去数据库里面查role。
+
+也就是说，涉及到身份和权限的内容，代码逻辑里面绝对不可以直接信任sessionID。
+
+**关键点三**：注销时一定要invalidate()
+```java
+HttpSession session = request.getSession(false);
+if (session != null) {
+    session.invalidate();
+}
+```
+一些新手开发者写的登出操作，只是return了一个登出页面。而没有注销sessionID或者JWT之类的。这样就会出现，逻辑上好像登出了，实际上再打开这个页面还是可以用，并没有实现真正意义上的注销。
+
+**关键点四**：要注意CSRF防护
+
+虽说我们上面似乎已经启动了所有的防护（same-site,http-only,secure）,这看起来好像安全了，但是不完全够。特别时自己写sessionid逻辑的时候，兼容旧浏览器，SameSite=None（允许跨站 Cookie），存在跨站场景（如 SSO、第三方跳转），某些接口设计不规范（例如 GET 请求存在副作用），仍然需要 CSRF 防护。
+还需要加上`csrfToken`，即：
+- 登录后在 Session 中生成一个随机 csrfToken，返回给前端
+- 前端以后在请求头里带 X-CSRF-Token
+- 服务端比对请求头和 Session 中的值
+
+PS：原理是，Cookies会由浏览器自动发送，但是`csrfToken`在前端页面上，不会被第三方网站自动构造。
+
+✳因此总而言之是，其实不建议自己写sesssionID这一套登录逻辑，最好还是用spring security或Spring Session现有的逻辑，假设这是一个springboot项目的话。
+
+##### 示例2：Spring Security下的实现
+
+
+首先application.yaml之中配置的同时需要注意的，不用忘记配置防护。
+```yaml
+server:
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        name: JSESSIONID
+        http-only: true
+        secure: true
+        same-site: lax
+```
+下面给出两种写法:
+
+**写法一**
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+            // 1. 访问控制
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/login", "/error", "/static/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated()
+            )
+
+            // 2. 表单登录
+            .formLogin(form -> form
+                .loginPage("/login")
+                .loginProcessingUrl("/login")
+                .successHandler((request, response, authentication) -> {
+                    // 登录成功后的逻辑
+                    // 例如返回 JSON 或跳转首页
+                    response.sendRedirect("/home");
+                })
+                .failureHandler((request, response, exception) -> {
+                    // 登录失败后的逻辑
+                    response.sendRedirect("/login?error");
+                })
+                .permitAll()
+            )
+
+            // 3. 注销
+            .logout(logout -> logout
+                .logoutUrl("/logout")
+                .logoutSuccessUrl("/login?logout")
+                .invalidateHttpSession(true)
+                .deleteCookies("JSESSIONID")
+            )
+
+            // 4. CSRF
+            .csrf(csrf -> csrf
+                // 服务端渲染页面可以用默认方案
+                // 前后端分离但仍然用 Session/Cookie 时，常改成 CookieCsrfTokenRepository
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+            )
+
+            // 5. Session 管理
+            .sessionManagement(session -> session
+                // 只有需要时才创建 Session，常见默认选择
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+
+                // 防 Session Fixation：登录后迁移 Session
+                .sessionFixation(fixation -> fixation.migrateSession())
+
+                // 同一账号最多一个会话；按需调整
+                .maximumSessions(1)
+                .maxSessionsPreventsLogin(false)
+            );
+
+        return http.build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    UserDetailsService userDetailsService() {
+        return username -> {
+            // ===== 伪码 =====
+            // user = userRepository.findByUsername(username)
+            // if user == null: throw UsernameNotFoundException
+            // return org.springframework.security.core.userdetails.User.builder()
+            //        .username(user.getUsername())
+            //        .password(user.getPasswordHash())   // 数据库存的是哈希，不是明文
+            //        .roles(user.getRoles()...)
+            //        .disabled(!user.isEnabled())
+            //        .accountLocked(user.isLocked())
+            //        .build();
+
+            throw new UnsupportedOperationException("replace with real UserDetails lookup");
+        };
+    }
+}
+```
+
+**写法二**
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/login", "/error", "/static/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated()
+            )
+            .formLogin(form -> form
+                .loginPage("/login")
+                .loginProcessingUrl("/login")
+                .successHandler(authenticationSuccessHandler())
+                .failureUrl("/login?error")
+                .permitAll()
+            )
+            .logout(logout -> logout
+                .logoutUrl("/logout")
+                .logoutSuccessUrl("/login?logout")
+                .invalidateHttpSession(true)
+                .deleteCookies("JSESSIONID")
+            )
+            .csrf(csrf -> csrf
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+            )
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+                .sessionFixation(fixation -> fixation.migrateSession())
+                .maximumSessions(1)
+                .maxSessionsPreventsLogin(false)
+            );
+
+        return http.build();
+    }
+
+    @Bean
+    AuthenticationSuccessHandler authenticationSuccessHandler() {
+        SavedRequestAwareAuthenticationSuccessHandler delegate =
+                new SavedRequestAwareAuthenticationSuccessHandler();
+        delegate.setDefaultTargetUrl("/home");
+
+        return (request, response, authentication) -> {
+            // 这里放你自己的成功后逻辑
+            delegate.onAuthenticationSuccess(request, response, authentication);
+        };
+    }
+}
+```
+
+哪一个正确？——后者更加规范。
+
+一般来说，在 Spring Security 里，自定义 successHandler 要谨慎。
+
+它会替换框架默认的“认证成功后处理逻辑”，最常见影响是覆盖掉默认跳转行为，比如表单登录里基于 SavedRequest 的回跳。
+
+但像 CSRF 校验、OAuth2 的 state / nonce 处理、session fixation 防护，并不主要由 successHandler 负责，通常不会因为替换 successHandler 就自动失效。
+
+因此，除非开发者明确知道自己要接管认证成功后的后续流程，否则不建议直接完全自定义。
+
+更常见、更稳妥的做法有两种：
+
+1. 组合一个 SavedRequestAwareAuthenticationSuccessHandler 作为 delegate，
+   先执行自己的业务逻辑，再调用 delegate.onAuthenticationSuccess(...)，
+   这样可以保留 Spring Security 默认的成功跳转处理。
+
+2. 继承 SavedRequestAwareAuthenticationSuccessHandler，
+   在 onAuthenticationSuccess(...) 中加入自己的逻辑，
+   然后调用 super.onAuthenticationSuccess(...)，
+   从而保留默认的 SavedRequest / defaultTargetUrl 处理。
+
+
+PS：个人感觉spring security是代码审计里面比较难看的地方。很多东西并不是显示执行的。如果对于spring security并不是很了解，就会出现，很多东西你以为没有做其实做了，很多东西你以为框架帮你做了，实际上被覆盖了没有做。相对而言，开发者也会因为这个原因，容易产生一些误用。
+
+后面我们可能单独以一个小节的形式来讨论spring security。
+
 
 
 3.3.3 shiro
@@ -823,7 +1194,7 @@ https://victim-app.com/auth/wechat/callback?code=CODE_ATTACKER
 这个时候，用户拿着攻击者的授权码，实际上登录了攻击者的账号。如果用户在这个账户上执行一些敏感操作，比如上传某些信息，输入密码等等，会导致 信息泄露、操作滥用、信任破坏。
 甚至一些更不严格的情况之下，可以诱导用户，把自己的手机号绑定到攻击者提供的微信号之上。
 
-于是发生了CSRF。
+于是发生了login CSRF / authorization response injection。
 
 那我们接下来讨论两个问题：
 - 这种CSRF，我们常见的CSRF防护机制是否能够防护？
