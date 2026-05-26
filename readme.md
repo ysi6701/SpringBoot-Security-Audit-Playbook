@@ -726,30 +726,48 @@ public String generateToken(String username, List<String> roles) {
 
 3.3.4 just password??
 
-
-#### 3.3.5 OAuth2
+#### 3.3.5 OAuth2 / OIDC
 
 另一种非常常见的认证方式，是借助 OAuth2 实现第三方登录。比如，小明要登录网站 A，网站 A 除了支持验证码登录、账号密码登录之外，还支持微信、QQ 等第三方登录。
 
->需要注意OAuth2不只是可以用在第三方登录认证上，这里只是列举一个常见的，好理解的例子。同时也贴合我们这一章的主题，认证和权限机制。
+>需要注意，OAuth2 不只是可以用于基于 OAuth2/OIDC 的第三方登录认证，这里只是列举一个常见且容易理解的例子。同时也贴合本章“认证与权限机制”的主题。
+>实际上，严格来说，OAuth2 最初设计的目标是“授权（Authorization）”，而不是“认证（Authentication）”。但由于 OAuth2 天然已经具备了用户跳转、授权确认、token 下发等流程，非常适合作为登录体系的基础，因此现实世界大量平台逐渐开始使用 OAuth2 实现第三方登录。
+>随后，IETF/OpenID Foundation 发现这种基于 OAuth2 的认证需求已经成为事实标准，于是进一步将“身份认证”相关内容标准化，形成了 OIDC（OpenID Connect）。
+>
+>因此，现代互联网中的“第三方登录”，很多实际上已经是：
+>```OAuth2（授权框架）+OIDC（身份认证层）```
+>但由于历史原因、系统演化以及兼容性问题，现实中的系统实现往往并不完全统一。目前常见情况包括：
+>- 仅使用 OAuth2 的旧系统
+>- 标准 OIDC 实现
+>- OAuth2 + 自定义身份层的“类 OIDC”实现
+> 各种基于历史包袱的魔改版本
+> 
+>因此，在进行 OAuth2/OIDC 安全分析时，需要结合具体实现判断其真实认证流程，而不能仅依据“OAuth 登录”这一名称进行推断。
+
+
+🤔 **以一个较早、基于 OAuth2 的第三方认证流程为例来分析：**
 
 如果研究这一部分的安全问题，就需要先弄清楚：用户扫一个码，或者点击“允许登录”之后，到底发生了哪些动作？
 
-* 小明在网站 A 的客户端页面上，选择“微信登录”，随后跳转到微信的授权页面完成认证与授权（现在通常是手机扫码，或者在电脑端已登录微信时直接点击确认）。
-* 微信的授权服务器在用户确认授权后，会把一个 `code`（授权码）返回给网站 A 的后端服务器（严格来说，通常不是返回给前端，而是通过浏览器重定向携带给后端）。
-* 网站 A 的后端服务器拿着这个 `code`，向微信的授权服务器请求兑换 `access token`。
-* 获得 `access token` 后，网站 A 的后端服务器便可以访问微信的资源服务器，例如获取小明的昵称、头像、OpenID 等信息。
-* 拿到这些信息后，尤其是 `OpenID`（用户在当前应用下的唯一标识），网站 A 就能够确认“当前登录的确实是小明”，并完成第三方身份绑定与登录。
-* 接下来，为了维持登录状态，网站 A 通常会再向小明签发自己的登录凭证，例如 Session Cookie 或 JWT。
-* 之后，小明继续访问网站 A 的服务时，实际使用的是网站 A 自己签发的 JWT 或 Cookie 进行认证，而不是之前 OAuth 流程中的 `code` 或 `access token`。
+- 小明在网站 A 的客户端页面上，选择“微信登录”，随后跳转到微信的授权页面完成认证与授权（现在通常是手机扫码，或者在电脑端已登录微信时直接点击确认）。
+- 微信的授权服务器在用户确认授权后，会把一个`code`（授权码）返回给网站 A 的后端服务器（严格来说，通常不是返回给前端，而是通过浏览器重定向携带给后端）。
+- 网站 A 的后端服务器拿着这个`code`，向微信的授权服务器请求兑换`access token`。
+- 获得`access token`后，网站 A 的后端服务器便可以访问微信的资源服务器，例如获取小明的昵称、头像、openid 等信息。
+- 在一些较早或非标准 OIDC 的实现中，客户端通常会继续通过用户信息接口获取身份信息，并利用 `openid`（用户在当前应用下的唯一身份标识）确认“当前登录的确实是小明”，从而完成第三方身份绑定与登录。
+- 接下来，为了维持登录状态，网站 A 通常会再向小明签发自己的登录凭证，例如 Session Cookie 或 JWT。
+- 之后，小明继续访问网站 A 的服务时，实际使用的是网站 A 自己签发的 JWT 或 Cookie 进行认证，而不是之前 OAuth 流程中的 code 或 access token。
 
+基于这个原理，我们其实就可以开始分析，OAuth2/OIDC 体系中常见的误用与错误使用方式。
 
-基于这个原理，我们其实就可以开始分析，OAuth2会出现怎样的误用和错用了。
-这种分析其实也是有技巧的，很多安全机制出现误用和错误主要有几个原因：
-- 不理解安全基础：弱密钥，乱存不应该存的东西如`code`，`access token`等
-- 误解了组件地功能：常见的，把认证和授权不分等
-- 惰性或省略步骤：比如，只接收不验签，不验证有效期等。
-- 过度自定义或者修改规范：不遵循JWT或RFC规范地自定义
+这种分析其实也是有技巧的。很多安全机制出现误用或错误，主要有几个原因：
+
+- 不理解安全基础：弱密钥、错误存储不应长期保存的内容（如 code、access_token 等）
+
+- 误解组件功能：典型如把“认证”和“授权”混为一谈
+
+- 惰性或省略步骤：例如只接收 token 不验签、不校验有效期等
+
+- 过度自定义或修改规范：不遵循 JWT、OAuth2、OIDC 或 RFC 的既有规范，自行设计安全逻辑
 
 PS：其实成熟的安全机制和密码学是差不多的，很多时候不建议开发人员自己乱来，应该遵守已有的规范，一步不差
 
@@ -794,7 +812,7 @@ https://api.weibo.com/oauth2/authorize?response_type=code&client_id=3023520088&r
 https://open.weixin.qq.com/connect/qrconnect?appid=wxafc256bf83583323&redirect_uri=https%3A%2F%2Fpassport.bilibili.com%2Fpc%2Fpassport%2FsnsLogin%3Fcsrf_state%3Ddec681105d9af51dc3b873ff67f6fdb0%26sns_platform%3Dwechat%26source%3Dmain-fe-header%26go_url%3Dhttps%253A%252F%252Fwww.bilibili.com%252F&response_type=code&scope=snsapi_login&state=authorize#wechat_redirect
 ```
 
-具体的作用就是，用户在访问我的网站，请求第三方认证的时候，我的网站生成一个random的state码，存在我的session或者数据库（通常是redis）中，然后微信回调时，会把这个state带回来。然后我验证这个state，证明，嗯这个确实是我这个网站发出的认证请求。
+具体的作用就是，用户在访问我的网站，请求第三方认证的时候，我的网站生成一个random的state码，存在我的session或者数据库（通常时redis）中，然后微信回调时，会把这个state带回来。然后我验证这个state，证明，嗯这个确实是我这个网站发出的认证请求。
 
 那么不校验state会有什么问题？
 
@@ -814,7 +832,7 @@ https://victim-app.com/auth/wechat/callback?code=CODE_ATTACKER
 ⭐对于第一个问题，一些同学可能会认为，CSRF嘛，其实有很多机制可以防护，比如SameSite Cookie,CSRF Token,Referer/Origin 校验。似乎OAuth2不做校验，问题也不大……？
 
 我们分析一下，上述的机制究竟做了什么，上面的三个机制，其实都是在已经完成了登录的情况下进行防护的。
-但是像OAuth2场景下，用户正在完成登录这个动作。
+但是像OAuth2常见下，用户正在完成登录这个动作。
 
 - SameSite Cookie？一方面我还没有登录，一般来说没有认证的那种Cookie，无从携带Cookie。另一方面OAuth2回调请求通常是GET请求，大部分浏览器在 SameSite=Lax 下允许顶级导航 GET 请求携带 cookie。回调本质是 第三方重定向，而非跨站表单提交，因此 SameSite 对防止 OAuth2 CSRF 作用有限。
 
@@ -828,7 +846,7 @@ https://victim-app.com/auth/wechat/callback?code=CODE_ATTACKER
 ⭐对于第二个问题，当我们理解了上面的原理，你发现哪些url有问题？
 - 第二条，`state=test`，显然是一个静态或固定值，很显然state作为一个验证功能的字段，不应该是一个可以被猜测和推断，甚至固定下来的静态值。这意味着任何人都可以伪造请求登录。（test，显然是开发测试时为了方便设置的值，竟然被上线了……）
 - 第三条，同样的问题，固定的`state=cp`。此外，这条 URL 还存在多重重定向，使攻击面进一步放大，增加被滥用的可能性。
-- 第四条，就更加优秀了，直接没有`state`参数了，有两种可能，一是自己实现了一个状态认证（比如放在session里面，临时缓存了一个ticket）；二是直接就裸奔，没有用`state`。前者不推荐，理论上在实现正确的情况下，也能够安全，但实际上容易实现出问题来。另外，按这个网站的调性，我感觉是后者的可能更大一点。
+- 第四条，就更加优秀了，直接没有`state`参数了，有两种可能，一是自己实现了一个状态认证（比如放在session里面，临时缓存了一个ticket；二是直接就裸奔，没有用`state`。前者不推荐，理论上在实现正确的情况下，也能够安全，但实际上容易实现出问题来。另外，按这个网站的调性，我感觉是后者的可能更大一点。
 
 像这个问题，小站的正确率不是很高，稍微大一点的平台，自身有明确研发部门的平台会好点。平时做登录的时候，可以关注一下这个方面的问题，感受一下。另外不是这一条url会出问题，而是后面回调（callback）会出问题
 
@@ -947,39 +965,250 @@ public Map<String, Object> callback(@RequestParam("code") String code,
 这属于，看见了必须要修，但是未必是我们先找到的问题。
 
 
-PS：题外话，关于架构设计，我们其实可以分析一下，利用OAuth2做第三方认证，这个设计背后的信任假设是什么。
+🤔 **那OIDC又有什么不同呢？**
 
-目前大部分平台在注册环节的核心要求，还是需要妥善管理账号——也就是说，不能允许出现大量来源不明的“黑账号”。
 
-那么，为什么很多平台认为通过微信或QQ进行第三方验证注册，可以缓解这一问题呢？其信任基础是什么？
+我们再来看在OIDC之下小明同学的登录，
+- 小明在网站 A 的客户端页面上，选择“使用 Google/微信/企业 SSO 登录”，随后跳转到身份提供方（Identity Provider，IdP）的认证页面完成登录与授权。
+- 身份提供方完成认证后，会把一个`code`（授权码）返回给网站 A 的回调地址，同时通常还会携带此前生成的 state，用于防止登录 CSRF。
+- 网站 A 的后端服务器拿着这个`code`，向身份提供方的token endpoint请求兑换`token`。
+- 从这一步开始，一切就有点不同了，OIDC中，服务器不仅会获得`access token`，还会获得`id_token`，有些时候还会获得`refresh_token`。
+- 然后网站A会对`id_token`进行验证，验证通过之后，网站A就可以通过`id_token`提供的用户身份来确认当前登录的用户是谁。
+- 接下来，网站 A 通常仍会向用户签发自己系统内部的 Session Cookie 或 JWT，用于维持自身业务系统的登录态。
 
-可以理解为，平台默认的假设是：微信和QQ可以妥善管理账号。因此，逻辑链条大致如下：
-
+那问题来了`id_token`具体是什么？它通常是一个JWT，会包括
 ```
-微信/QQ能够妥善管理注册接口 
-→ 不会出现大量黑微信号/QQ号 
-→ 我的平台基于微信/QQ号进行验证 
-→ 可以避免大量黑账号出现 
-→ 我可以借助微信和QQ现有的安全管理，以较低成本治理账号
+sub：用户唯一身份标识（subject），用于确定需要登录的用户究竟是谁
+iss：token签发者（issuer）
+aud：token 的目标客户端（这个例子中就是A网站，不能拿着签发给A网站的token去登录B网站）
+exp：过期时间
+iat：签发时间
+nonce：用于防止重放攻击
 ```
 
-听起来这个假设合乎周礼，而且还能节约成本，看起来是一件美事。但这个假设真的可靠吗？
+那么其实关于id_token，其实和JWT的验证流程就比较相似了。
 
-通常情况下，它并不完全可靠。截止目前，微信号和QQ号的买卖甚至可以在淘宝等平台半公开进行。
+- 验签：校验 id_token 的签名是否合法，确认内容没有被篡改
+- 校验 iat、exp 等时间字段，确认 token 未过期、未失效
+- 校验 iss（issuer），确认 token 确实来自预期的身份提供方
+- 校验 aud（audience），确认这个 token 的目标客户端确实是自己
+- 校验 nonce，防止登录流程中的重放攻击
+- 在上述校验全部通过后，客户端才会信任其中的 sub（subject，用户唯一身份标识），并将其视为“当前登录用户”的身份依据
 
-一个容易理解的类比是：很多平台使用手机号来验证和绑定身份。由于政策和法律原因，手机号的管理相比QQ和微信要严格得多，但仍然存在大规模的手机号交易。这就说明，上述逻辑链条的第二步——“不会出现大量黑号”—就是值得怀疑的。
+从代码审计的角度看来，这一步需要注意和JWT需要注意的东西，不能够漏掉，具体参见3.3.1 JWT 的部分
 
-因此，很多平台的做法是：允许用户通过微信或QQ快速登录，但仍要求绑定手机号——双重验证，看起来安全了些。但题外话是，这依旧不能完全保障安全。
+那`nonce`究竟是什么呢？这个部分是需要客户端来处理，具体而言：
 
-遗憾的是，根据我们对黑产的认知，电话卡号作为身份验证手段，其实已经变得相当脆弱。在校验不严格的情况下，完全可以通过线上接码平台完成短信验证，而且成本非常低廉。因此，很多平台不得不增加更多认证手段，例如一些云服务平台会加入更严格的身份认证、生物信息认证，甚至支付宝认证（显然是阿里体系）等。
+- 客户端需要生成一个高熵的`nonce`参数，随着认证请求发送
+- 认证服务提供方，如果收到有`nonce`，则需要在后续发回的`id_token`里面附带上`nonce`。
+- 客户端检验`nonce`，需要和自己发出的`nonce`进行对比，看是否匹配。检验通过之后，还需要立即删除或者比较已使用（防止被重放）
 
-当然，在面试时回答问题，可以这样回答，但也不要这样回答。
+下面给出一段在spring security之中的写法
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
 
-“安全是一个成本部门”大多数公司如此认为，包括一些很知名的公司也是如此。一些公司no care比如水军号，甚至其他不太合法的账号，甚至为了业务增长，默许纵容这样的账号存在。
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/login**", "/oauth2/**", "/error").permitAll()
+                .anyRequest().authenticated()
+            )
+            .oauth2Login(oauth2 -> oauth2
+                .loginPage("/login")                    // 自定义登录页面
+                .defaultSuccessUrl("/home", true)       // 认证成功默认跳转
+                // 注意：这里完全不设置 .successHandler()
+                // 也不设置 .userInfoEndpoint() 的自定义服务
+            )
+            .oauth2ResourceServer(oauth2 -> oauth2
+                .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter()))
+            )
+            .csrf(csrf -> csrf.disable())               // 根据实际场景评估
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+            );
 
-这存在一个业务增长和安全平衡的问题。甚至很多时候并不是平衡，而是业务增长远远重要于安全问题。安全问题在很多公司在出事前，只服务于一个主题：合规，不被罚。
+        return http.build();
+    }
+}
+```
+好消息是，Spring Security 会完整保留默认处理链（包括 nonce 校验、UserService 加载、SavedRequest 处理等）。这是否意味着这个地方不需要额外的安全审计了？
 
-因此，可以回答原理和逻辑，但是也要说明和业务之间的平衡和取舍，至少听起来像服务于合规。安全和业务的关系，有些时候就像数学和工程的关系一样。
+坏消息是，那是使用最基础的默认情况的用例。通常情况下，因为业务逻辑的不同，是需要进行一定的自定义的（尤其是.successHandler()），于是会出现覆盖掉框架逻辑的情况，而这个时候如果不进行正确地的继承和补充，就会出现，以为安全了，实际不安全的问题。
+
+错误示例
+```java
+.oauth2Login(oauth2 -> oauth2
+    .loginPage("/login")
+    .defaultSuccessUrl("/home", true)       // 这行实际被覆盖，无效
+    .successHandler((req, res, auth) -> {   // 【核心错误点】
+        OidcUser user = (OidcUser) auth.getPrincipal();
+        saveUserToDatabase(user);           // 直接业务操作
+        res.sendRedirect("/home");          // 直接跳转
+    })
+    .failureHandler(customFailureHandler())
+)
+```
+在这个例子中，.successHandler 使用 Lambda：完全替换默认处理器，没有继承任何框架实现。于是nonce和state校验就可能会被绕过。
+
+正确的例子
+```java
+.oauth2Login(oauth2 -> oauth2
+    .loginPage("/login")
+    .defaultSuccessUrl("/home", true)
+    .userInfoEndpoint(userInfo -> userInfo
+        .oidcUserService(customOidcUserService())  // 优先在这里扩展
+    )
+    .successHandler(customOidcSuccessHandler())    // 使用继承方式
+    .failureHandler(customFailureHandler())
+)
+
+@Component
+public class CustomOidcSuccessHandler extends SavedRequestAwareAuthenticationSuccessHandler {
+
+    private final UserService userService;
+
+    public CustomOidcSuccessHandler(UserService userService) {
+        this.userService = userService;
+        setDefaultTargetUrl("/home");
+        setAlwaysUseDefaultTargetUrl(true);
+    }
+
+    @Override
+    public void onAuthenticationSuccess(HttpServletRequest request,
+                                        HttpServletResponse response,
+                                        Authentication authentication) 
+            throws IOException, ServletException {
+        
+        // 【关键：必须先调用 super，保留框架全部后置逻辑】
+        super.onAuthenticationSuccess(request, response, authentication);
+        
+        // 再执行自定义业务
+        OidcUser oidcUser = (OidcUser) authentication.getPrincipal();
+        userService.saveOrUpdateUser(oidcUser);
+    }
+}
+
+@Bean
+public OAuth2UserService<OidcUserRequest, OidcUser> customOidcUserService() {
+    OidcUserService delegate = new OidcUserService();
+    return userRequest -> {
+        OidcUser oidcUser = delegate.loadUser(userRequest);  // 先走默认（含 nonce 校验）
+        
+        // 安全扩展自定义逻辑
+        Set<SimpleGrantedAuthority> authorities = new HashSet<>(oidcUser.getAuthorities());
+        authorities.add(new SimpleGrantedAuthority("ROLE_USER"));
+        
+        return new DefaultOidcUser(authorities, oidcUser.getIdToken(), oidcUser.getUserInfo());
+    };
+}
+```
+为什么这样更安全？逻辑是什么？
+因为在
+```java
+.userInfoEndpoint(userInfo -> userInfo
+    .oidcUserService(customOidcUserService())  // 优先在这里扩展
+)
+```
+之中的`customOidcUserService()`通常会先调用`delegate.loadUser(userRequest)`（即 Spring Security 默认的 OidcUserService）。这就确保了 nonce 校验（防止重放攻击）、state 参数验证、Token 完整性检查、UserInfo 获取等 OIDC 协议层面的安全机制在自定义逻辑之前就已经完成。
+而后面的`.successHandler(customOidcSuccessHandler()) `，`CustomOidcSuccessHandler `继承了`SavedRequestAwareAuthenticationSuccessHandler`的所有能力，包括 SavedRequest 处理、SecurityContext 持久化、默认重定向逻辑等。并通过super调用来完整执行。它会执行认证成功后的标准化处理，确保 nonce/state 等前面已完成的校验真正“落地”，同时处理 Session、安全上下文和跳转等。
+这样一前一后，实际上就完整地继承了spring security框架原本默认执行地安全机制。
+
+
+当然，生产环境之下更加安全的做法可能还要考虑几个问题：
+- 虽说正确配置的spring security确实能够自动校验`nonce`，但是通常来说还是需要做显示校验进行加固。原因有二：
+    - 1.默认配置的方案，在分布式系统的情况下，可能会出现`nonce`对不上的问题，导致这个机制实际上是失效的。尤其无 session 亲和性或使用 Redis 共享存储时。
+    - 2.日志和后台监控上，有些时候是需要记录一下校验情况的，当然不要把校验过程中的敏感信息打印到log
+- SuccessHandler 中的业务逻辑放置：自定义 CustomOidcSuccessHandler 中，业务操作必须放在 super.onAuthenticationSuccess() 之后。
+    - super 调用会完成框架的 SavedRequest 处理、SecurityContext 持久化、重定向等收尾工作。
+    - 如果把保存用户到 DB 等敏感/耗时操作放在 super 之前，一旦业务抛出异常，框架清理流程可能未执行，导致状态不一致或安全上下文丢失。
+    - 推荐顺序：super 先执行 → 再执行业务逻辑 → 必要时捕获异常并做降级处理（不影响用户跳转）。
+
+
+除此之外，还有：
+
+##### 第二关：application.yaml的配置问题
+```yaml
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          keycloak:
+            client-id: xxx
+            client-secret: xxx
+            authorization-grant-type: authorization_code
+            redirect-uri: "{baseUrl}/login/oauth2/code/keycloak"
+            scope: profile, email   # 误用：缺少 openid
+            # redirect-uri 可能写成通配符或未注册
+```
+比如没有配置openid scope，这种情况下也能够正常跑，但是会降级到普通的OAuth2，导致nonce机制失效，增加重复风险。
+
+##### 第三关：Session与Token存储不当
+
+在无状态或 SPA 场景下仍依赖默认 HttpSession 存储 nonce/token。
+```java
+// 误用示例（配置 + 代码）
+@Bean
+public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    http
+        .sessionManagement(session -> session
+            .sessionCreationPolicy(SessionCreationPolicy.STATELESS)  // 误用：无状态却依赖 session nonce
+        )
+        .oauth2Login(...)  // 默认使用 HttpSession 存储 nonce
+        ;
+    return http.build();
+}
+
+// 另外可能出现的误用：前端直接处理 Token
+// 在 Controller 或前端代码中：
+@PostMapping("/callback")
+public void handleCallback(@RequestBody String idToken) {
+    // 直接存 localStorage 或 cookie
+    storeInCookie(idToken);  // 高危：扩大重放窗口
+}
+```
+
+这种情况下：STATELESS 策略下 nonce 无法持久化，导致验证失败或被绕过；Token 明文持久化扩大攻击面。
+
+
+>PS：题外话，关于架构设计，我们其实可以分析一下，利用OAuth2做第三方认证，这个设计背后的信任假设是什么。
+>
+>目前大部分平台在注册环节的核心要求，还是需要妥善管理账号——也就是说，不能允许出现大量来源不明的“黑账号”。
+>
+>那么，为什么很多平台认为通过微信或QQ进行第三方验证注册，可以缓解这一问题呢？其信任基础是什么？
+>
+>可以理解为，平台默认的假设是：微信和QQ可以妥善管理账号。因此，逻辑链条大致如下：
+>
+>```
+>微信/QQ能够妥善管理注册接口 
+>→ 不会出现大量黑微信号/QQ号 
+>→ 我的平台基于微信/QQ号进行验证 
+>→ 可以避免大量黑账号出现 
+>→ 我可以借助微信和QQ现有的安全管理，以较低成本治理账号
+>```
+>
+>听起来这个假设合乎周礼，而且还能节约成本，看起来是一件美事。但这个假设真的可靠吗？
+>
+>通常情况下，它并不完全可靠。截止目前，微信号和QQ号的买卖甚至可以在淘宝等平台半公开进行。
+>
+>一个容易理解的类比是：很多平台使用手机号来验证和绑定身份。由于政策和法律原因，手机号的管理相比QQ和微信要严格得多，但仍然存在大规模的手机号交易。这就说明，上述逻辑链条的第二步——“不会出现大量黑号”—就是值得怀疑的。
+>
+>因此，很多平台的做法是：允许用户通过微信或QQ快速登录，但仍要求绑定手机号——双重验证，看起来安全了些。但题外话是，这依旧不能完全保障安全。
+>
+>遗憾的是，根据我们对黑产的认知，电话卡号作为身份验证手段，其实已经变得相当脆弱。在校验不严格的情况下，完全可以通过线上接码平台完成短信验证，而且成本非常低廉。因此，很多平台不得不增加更多认证手段，例如一些云服务平台会加入更严格的身份认证、生物信息认证，甚至支付宝认证（显然是阿里体系）等。
+>
+>当然，在面试时回答问题，可以这样回答，但也不要这样回答。
+>
+>“安全是一个成本部门”大多数公司如此认为，包括一些很知名的公司也是如此。一些公司no care比如水军号，甚至其他不太合法的账号，甚至为了业务增长，默许纵容这样的账号存在。
+>
+>这存在一个业务增长和安全平衡的问题。甚至很多时候并不是平衡，而是业务增长远远重要于安全问题。安全问题在很多公司在出事前，只服务于一个主题：合规，不被罚。
+>
+>因此，可以回答原理和逻辑，但是也要说明和业务之间的平衡和取舍，至少听起来像服务于合规。安全和业务的关系，有些时候就像数学和工程的关系一样。
+
+
 
 
 ### 3.4 数据库与数据安全（DAO层 / Mapper / Repository）
