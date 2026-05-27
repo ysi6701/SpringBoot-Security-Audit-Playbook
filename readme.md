@@ -388,9 +388,10 @@ sky-take-out-main
 - 该机制在何种前提下才能实现这些安全保障？
 
 反之，我们可以发现，出现漏洞的情况无非：
-- 对 JWT 功能的误解，将其用于无法提供保护的场景；
-- 未正确遵循 JWT 的使用条件，导致其安全保障失效。
+- 对安全机制功能的误解，将其用于无法提供保护的场景；
+- 未正确遵循安全机制的使用条件，导致其安全保障失效。
 
+本小节前半部分主要聚焦于认证凭证与会话实现层，即 Session、Cookie、JWT 等能够直接承载登录状态的具体机制；后半部分则主要聚焦于认证授权框架与权限模型层，即 OAuth2/OIDC、SSO、RBAC 等更偏向认证流程组织、信任边界划分与授权决策设计的内容。
 
 
 #### 3.3.1 JWT
@@ -1092,10 +1093,234 @@ PS：个人感觉spring security是代码审计里面比较难看的地方。很
 后面我们可能单独以一个小节的形式来讨论spring security。
 
 
+#### 3.3.3 shiro
 
-3.3.3 shiro
+一些老项目，特别是Java单体应用会喜欢用这个。其实在springboot体系下应该是不多的。
 
-3.3.4 just password??
+行业的偏向大概是
+- 新项目：更多用 Spring Security
+- 老项目 / 非 Spring 项目：Shiro 仍然很多
+- 微服务 / 前后端分离：JWT + Spring Security 更主流
+
+有点偏题，但是既然讨论到了认证，这个方向我们依旧讨论一下。
+
+首先，我们要理解一下shiro登录的整个流程发生了什么：
+- 前端把用户名和密码提交到后端
+- 后端把它们封装成`AuthenticationToken`，最常见是`UsernamePasswordToken`。
+- 拿到当前`Subject`，调用`subject.login(token)`发起认证。
+- `SecurityManager`会把这次认证委托给内部的`Authenticator`，再去找合适的`Realm`。
+- 能处理这个token的`Realm`会被调用，从数据库、LDAP 或其他数据源里查用户，并返回`AuthenticationInfo`；随后由`CredentialsMatcher`比对“用户提交的凭证”和“系统保存的凭证”是否一致。
+- 如果`login`没抛异常，说明认证成功；这时`subject.isAuthenticated()`会返回`true`。
+
+其中通常需要我们自己写的核心代码是放在Realm里面的。Realm……是什么？
+
+按照官方的定义是，一个能够访问应用特定安全数据的组件。通俗来说，就是把你某个指定的数据库，文件系统或者LDAP里面的数据，翻译成Shiro能够理解的格式。
+
+下面给出一个例子
+
+第一段是一个典型的自定义Realm认证代码，可以看出主要做的事情就是在数据库之中查出密码摘要
+```java
+public class UserRealm extends org.apache.shiro.realm.AuthorizingRealm {
+
+    private UserService userService;
+
+    public UserRealm(UserService userService) {
+        this.userService = userService;
+    }
+
+    // 授权：这里先略，重点看认证
+    @Override
+    protected org.apache.shiro.authz.AuthorizationInfo doGetAuthorizationInfo(
+            org.apache.shiro.subject.PrincipalCollection principals) {
+        return null;
+    }
+
+    // 认证：登录时会走这里
+    @Override
+    protected org.apache.shiro.authc.AuthenticationInfo doGetAuthenticationInfo(
+            org.apache.shiro.authc.AuthenticationToken token)
+            throws org.apache.shiro.authc.AuthenticationException {
+
+        String username = (String) token.getPrincipal();//把账户名取出来，比如"zhangsan"，getCredentials() → 取“密码”
+
+        // 1. 根据用户名查用户
+        User user = userService.findByUsername(username);
+        if (user == null) {
+            return null; // Shiro 会当成账号不存在
+        }
+
+        // 2. 返回数据库中的“正确凭证”
+        // 第一个参数：主身份信息，可以放用户名/用户对象/用户ID
+        // 第二个参数：数据库里的密码摘要
+        // 第三个参数：realm 名称
+        return new org.apache.shiro.authc.SimpleAuthenticationInfo(
+                user,
+                user.getPasswordHash(),
+                getName()
+        );
+    }
+}
+```
+
+登录代码大致长整个样子
+```java
+UsernamePasswordToken token =
+        new UsernamePasswordToken(username, password);
+
+Subject currentUser = SecurityUtils.getSubject();
+currentUser.login(token);
+```
+诶，我们定义的Realm怎么没有被调用？还有验证密码是否正确的地方在哪里？
+
+事实上，这个地方就是Java很多框架喜欢干的一件事，你以为它没有做，其实它悄悄做了。整个调用链其实是这个样子的
+```text
+Subject.login(token)
+    -> SecurityManager.login(...)
+        -> Authenticator.authenticate(...)
+            -> 找到能处理这个 token 的 Realm
+                -> 调用 Realm 获取 AuthenticationInfo
+                -> 做密码比对(通常是CredentialsMatcher完成的)
+```
+
+其实听起来和一个常规的密码匹配没有什么不同，相对普通手写登录流程的不同点在于，Shiro 会在 login(token) 之后，按照认证器和 Realm 配置，自动找到能处理该 token 的 Realm，并完成后续认证流程；默认多 Realm 策略是 AtLeastOneSuccessfulStrategy，也就是至少一个 Realm 成功就算成功。那么其实，基本的一些注意问题和普通的password认证是差不多的。
+
+比如，你应该用更先进的哈希算法（Argon2,Bcrypt,scrypt）来存储，不要使用md5，sha1(前些年一些平台发生过用md5加密用户密码，然后被脱库全部解密的故事)，最好的情况比如可以加盐，加胡椒，这样在最不幸地被人脱库地情况下，对方以难以用现有地彩虹表进行比对快速解密。即具体用什么哈希算法，加不加盐，加不加胡椒，这个是需要你自己设计的。
+
+然后就是日志方面的问题，一些人喜欢logger打万物，或者单纯是开发时为了调试方便后面忘记关了。一般来说，最好只打印某用户登录成功或者失败（的原因），不要把敏感数据，比如说密码打印进去，哈希过后的也不建议。通常，也没有人刻意去写把密码打印到logger里面去，就怕写切面的时候，写自动填充没有注意把密码打进去了。
+
+另一点就是，虽说shiro会有很多失败原因，但是前端最好不要暴露细节，只打一个“用户名或密码不正确”这样会更合理。
+
+另外值得注意的就是，Shiro不天然提供防暴力破解或者CSRF防护。
+
+这意味着，登录接口需要自己额外地去实现放暴力破解（比如在redis里面维护一个登录次数的键值对）。
+
+然后shiro的CSRF防护不是内置的，也就说需要单独自己再去实现一个csrf token。
+
+
+
+#### 3.3.4 just password??（仅表单登录，无状态管理）
+
+这种情况，在目前来看，至少不那么“流行”，但是如果说完全不存在其实也不对。仍有一些老系统，或者一些内网系统，工控设备，NAS，路由器，Jenkins……等依旧是这样的。
+
+毕竟它有一个巨大的优点是简单，开发简单，用户理解成本也低，兼容性非常强。而且只要正确使用其实也是安全的。
+
+不过，比起说这种方式“只有 password”，更准确的说法其实是：它不维持登录状态，或者说不做持续的会话状态管理。用户提交一次表单，服务端完成一次校验；一旦退出，或者当前访问结束，下次就需要再次输入用户名和密码重新登录。它强调的是“每次重新证明身份”，而不是“证明一次之后在一段时间内持续信任”。
+
+从某种角度来说，这种模式甚至有它自己的安全直觉。
+
+在一些安全要求非常严格的系统中，“不维持长期登录状态”反而可能是被刻意选择的设计。因为一旦系统不保存持续性的登录态，就意味着攻击者更难通过窃取 Cookie、劫持会话、复用令牌等方式长期冒用用户身份。用户每次重新进入关键操作前都重新认证，看起来麻烦，但在某些高敏感场景下，这种“麻烦”本身就是安全边界的一部分。
+
+
+这种登录方式的安全基础，确实主要建立在密码体系本身之上，但审计时不能只关注“密码是不是做了哈希存储”，还要连同认证入口周边的一整套保护一起看。
+
+从代码审计的角度，至少要检查以下几点：
+
+- 是否使用适合密码场景的哈希算法存储密码，例如 Argon2id、bcrypt、scrypt，而不是 MD5、SHA-1 或单轮通用散列。
+- 是否具备防自动化攻击能力，包括限速、失败惩罚、锁定策略、验证码，或其他抗撞库、抗密码喷洒措施。
+- 是否避免在日志、审计记录、异常信息和调试输出中泄露密码、口令、重置令牌等敏感数据。
+- 是否采用合理的口令策略，例如鼓励更长的密码或口令短语、拒绝弱口令和已泄露口令，而不是只机械强调字符种类复杂度。
+- 是否妥善保护 pepper、应用密钥、数据库凭据等秘密信息，避免硬编码在代码或配置文件中。
+- 是否强制使用 HTTPS/TLS，避免密码在传输过程中被窃听或篡改。
+- 是否存在账号枚举问题，例如通过“账号不存在”和“密码错误”的不同提示，帮助攻击者确认有效用户名。
+- 密码重置、找回密码流程是否比正常登录更薄弱（部分小网站，比如一些阅读平台会出现这样的问题）。很多系统登录流程本身做得还可以，但“忘记密码”反而成了整个认证体系里最短的一块木板。
+- 高权限账户是否启用了更强的认证措施，例如 MFA、多因素校验，或者至少要求更严格的登录保护。
+
+
+PS：好消息是，至少登录这部分不需要防范常规的cookie带来的csrf了，因为没有cookie，坏消息是，如果之后系统有步骤依赖浏览器自动会带上的凭证（例如 Cookie、Basic 认证凭据或客户端证书），那后续还是需要防范csrf。
+
+这里给几个例子：
+
+① 使用MD5加密密码。这个通常可以通过函数命名看出来，或者可以去工具类看看
+
+```java
+employee.setPassword(DigestUtils.md5DigestAsHex(PasswordConstant.DEFAULT_PASSWORD.getBytes()));
+```
+
+② 使用过于弱的默认密码，在第一次登录之后，没有强制用户进行修改
+```java
+public class PasswordConstant {
+
+    public static final String DEFAULT_PASSWORD = "123456";
+
+}
+```
+③ 登录接口缺乏爆破防护，易遭受暴力破解与口令枚举攻击
+```java
+/**
+ * 登录
+ *
+ * @param employeeLoginDTO
+ * @return
+ */
+@Operation(summary = "登录")
+@Parameters({
+        @Parameter(name = "employeeLoginDTO", description = "登录信息", required = true)
+})
+@PostMapping("/login")
+public Result<EmployeeLoginVO> login(@RequestBody EmployeeLoginDTO employeeLoginDTO) {
+    log.info("员工登录：{}", employeeLoginDTO);
+
+    Employee employee = employeeService.login(employeeLoginDTO);
+
+    // 登录成功后，生成jwt令牌
+    Map<String, Object> claims = new HashMap<>();
+    claims.put(JwtClaimsConstant.EMP_ID, employee.getId());
+    String token = JwtUtil.createJWT(
+            jwtProperties.getAdminSecretKey(),
+            jwtProperties.getAdminTtl(),
+            claims);
+
+    EmployeeLoginVO employeeLoginVO = EmployeeLoginVO.builder()
+            .id(employee.getId())
+            .userName(employee.getUsername())
+            .name(employee.getName())
+            .token(token)
+            .build();
+
+    return Result.success(employeeLoginVO);
+}
+```
+```java
+/**
+ * 员工登录
+ *
+ * @param employeeLoginDTO
+ * @return
+ */
+public Employee login(EmployeeLoginDTO employeeLoginDTO) {
+    String username = employeeLoginDTO.getUsername();
+    String password = employeeLoginDTO.getPassword();
+
+    // 1、根据用户名查询数据库中的数据
+    Employee employee = employeeMapper.getByUsername(username);
+
+    // 2、处理各种异常情况（用户名不存在、密码不对、账号被锁定）
+    if (employee == null) {
+        // 账号不存在
+        throw new AccountNotFoundException(MessageConstant.ACCOUNT_NOT_FOUND);
+    }
+
+    // 密码比对
+    // 进行md5加密，然后再进行比对
+    password = DigestUtils.md5DigestAsHex(password.getBytes());
+    if (!password.equals(employee.getPassword())) {
+        // 密码错误
+        throw new PasswordErrorException(MessageConstant.PASSWORD_ERROR);
+    }
+
+    if (employee.getStatus() == StatusConstant.DISABLE) {
+        // 账号被锁定
+        throw new AccountLockedException(MessageConstant.ACCOUNT_LOCKED);
+    }
+
+    // 3、返回实体对象
+    return employee;
+}
+```
+
+补充一点：和 Shiro 类似，Spring Security 并没有开箱即用、完整内置的防爆破/防刷子系统；它更像是提供了完善的认证架构和扩展点，例如 `AuthenticationProvider`、认证成功/失败事件、`AuthenticationFailureHandler` 等，实际项目里通常需要结合 Redis、网关限流、验证码或 MFA 自行实现登录保护策略。
+
+另外，也不要把希望完全寄托在网关、防火墙或 WAF 上。它们可以拦截一部分高频、低质量的攻击流量，但如果业务层本身没有失败计数、冷却、锁定、二次校验等机制，攻击者仍然可能通过代理池、分布式来源或低频慢速尝试来绕过单纯的边界限流。因此，登录保护最好同时落在入口层和应用层，而不是只依赖外围设施。
 
 #### 3.3.5 OAuth2 / OIDC
 
@@ -1580,6 +1805,20 @@ public void handleCallback(@RequestBody String idToken) {
 >因此，可以回答原理和逻辑，但是也要说明和业务之间的平衡和取舍，至少听起来像服务于合规。安全和业务的关系，有些时候就像数学和工程的关系一样。
 
 
+
+
+#### 3.3.6 Remember-Me
+
+
+
+#### 3.3.7 SSO
+
+#### 3.3.8 RBAC
+
+#### 3.3.9 ABAC/ACL
+
+
+#### 补充：Access Token / Refresh Token
 
 
 ### 3.4 数据库与数据安全（DAO层 / Mapper / Repository）
@@ -3206,22 +3445,6 @@ DataSource ds = (DataSource) ctx.lookup(jndiName);
 具体的，我们以一个shiro配置类为例进行分析
 
 ```java
-package com.example.shirodemo.config;
-
-import org.apache.shiro.mgt.SecurityManager;
-import org.apache.shiro.spring.security.interceptor.AuthorizationAttributeSourceAdvisor;
-import org.apache.shiro.spring.web.ShiroFilterFactoryBean;
-import org.apache.shiro.web.mgt.CookieRememberMeManager;
-import org.apache.shiro.web.mgt.DefaultWebSecurityManager;
-import org.apache.shiro.web.servlet.SimpleCookie;
-import org.springframework.aop.framework.autoproxy.DefaultAdvisorAutoProxyCreator;
-import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-
-import java.util.Base64;
-import java.util.LinkedHashMap;
-import java.util.Map;
-
 @Configuration
 public class ShiroConfig {
 
@@ -3333,5 +3556,6 @@ Shiro 的反序列化问题，本质上相当于**给攻击者打开了一扇门
 👉 将其视为一个**潜在高风险入口点**，在审计或整改阶段就进行修复，而不是等到可利用条件齐备。
 
 
+#### 3.8 怎么看Spring Security？
 
-
+#### 3.9 接口鉴权？
