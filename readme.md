@@ -1894,21 +1894,21 @@ create table persistent_logins (
 
 我们观察这个代码，一些基础的问题很显然
 1. 有没有硬编码key,有没有用很简单的key：`.key("a-very-long-random-secret-from-env")`
-- 看application.yaml之中的配置，有没有针对cookie的csrf安全防护，比如samesite,httponly,Secure,Path,Max-Age / Expires,Domain
-2. token常见的有效期问题，虽说要rememberMe，但是通常没有必要rememberMe一年，对吧？普通的系统，一般是7天，14天，30天。
+2. 看application.yaml之中的配置，有没有针对cookie的csrf安全防护，比如samesite,httponly,Secure,Path,Max-Age / Expires,Domain
+3. token常见的有效期问题，虽说要rememberMe，但是通常没有必要rememberMe一年，对吧？普通的系统，一般是7天，14天，30天。
 ```java
 //危险的配置
 .tokenValiditySeconds(Integer.MAX_VALUE)
 .tokenValiditySeconds(60 * 60 * 24 * 365)
 .tokenValiditySeconds(-1)
 ```
-3. token常见的注销问题，如果rememberMe在用户选择注销登录时，没有同步注销/清理，下次访问依旧会免登录。一些开发者可能会记得注销JWT/sessionID，但是可能会忘记rememberMe。当然，也不排除都忘记了的可能。
+4. token常见的注销问题，如果rememberMe在用户选择注销登录时，没有同步注销/清理，下次访问依旧会免登录。一些开发者可能会记得注销JWT/sessionID，但是可能会忘记rememberMe。当然，也不排除都忘记了的可能。
 ```java
             .logout(logout -> logout
                 .deleteCookies("JSESSIONID", "remember-me")
                 .permitAll()
 ```
-4. 是否使用了简单 Hash-Based Remember-Me，通常推荐的是persistent token remember-me。像这种简单Hash-Based rememberMe最大的问题就是，服务端不会保存token状态。因此只会判定是否过期了，无法主动拉黑或者注销某个token。在这种情况下，如果一个token泄露了，在这个token失效前，我们大概率对它无计可施。
+5. 是否使用了简单 Hash-Based Remember-Me，通常推荐的是persistent token remember-me。像这种简单Hash-Based rememberMe最大的问题就是，服务端不会保存token状态。因此只会判定是否过期了，无法主动拉黑或者注销某个token。在这种情况下，如果一个token泄露了，在这个token失效前，我们大概率对它无计可施。
 ```java
 base64(username:expirationTime:algorithmName:signature)
 
@@ -1917,7 +1917,7 @@ base64(username:expirationTime:algorithmName:signature)
     .tokenValiditySeconds(60 * 60 * 24 * 30)
 )
 ```
-5. 像token这个东西，通常也不建议明文保存，一般认为只保存`token hash`这个东西更加合适
+6. 像token这个东西，通常也不建议明文保存，一般认为只保存`token hash`这个东西更加合适
 ```sql
 create table persistent_logins (
     username varchar(64) not null,
@@ -1926,7 +1926,7 @@ create table persistent_logins (
     last_used timestamp not null
 );
 ```
-6. 自研 Remember-Me 是否把敏感信息放进 Cookie，比如：
+7. 自研 Remember-Me 是否把敏感信息放进 Cookie，比如：
 ```java
 Cookie cookie = new Cookie("remember-me", userId + ":" + password);
 ```
@@ -1939,7 +1939,7 @@ DigestUtils.md5DigestAsHex
 ```
 另一点就是，通常不建议信任`token`之中，用户提供的`role`等参数，需要后端再进行查验。
 
-7. 然后是日志不要乱打印`token`这样敏感的参数。
+8. 然后是日志不要乱打印`token`这样敏感的参数。
 
 
 🖊 然后，我们再讨论一些更有趣，更rememberMe本身的场景：
