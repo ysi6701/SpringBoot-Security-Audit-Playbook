@@ -1647,7 +1647,7 @@ public class SecurityConfig {
     .failureHandler(customFailureHandler())
 )
 ```
-在这个例子中，.successHandler 使用 Lambda：完全替换默认处理器，没有继承任何框架实现。于是nonce和state校验就可能会被绕过。
+在这个例子中，.successHandler 使用 Lambda：完全替换默认处理器，没有继承任何框架实现。后续的安全逻辑就可能会被绕过。
 
 正确的例子
 ```java
@@ -3988,17 +3988,18 @@ Shiro 的反序列化问题，本质上相当于**给攻击者打开了一扇门
 👉 将其视为一个**潜在高风险入口点**，在审计或整改阶段就进行修复，而不是等到可利用条件齐备。
 
 
-#### 3.8 怎么看Spring Security？
+### 3.8 怎么看Spring Security？
 
-#### 3.9 接口安全
+### 3.9 接口安全
 
+// todo
 
-#### 3.10 一些补充
+### 3.10 一些补充
 
-##### 3.10.1 RBAC
-
-
-##### 3.10.2 ABAC/ACL
+#### 3.10.1 RBAC
 
 
-##### 3.10.3 多租户权限
+#### 3.10.2 ABAC/ACL
+
+
+#### 3.10.3 多租户权限
