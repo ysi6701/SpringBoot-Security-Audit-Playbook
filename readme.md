@@ -5053,14 +5053,338 @@ Cookie 凭证 + CSRF Token + SameSite + 必要时来源校验 + 敏感操作二�
 
 // todo
 
-### 3.10 一些补充
+### 3.10 访问控制策略
+
+在实际系统建设中，安全问题并不总是来源于传统意义上的“漏洞”。很多时候，即使系统不存在明显的 SQL 注入、XSS、命令执行等安全缺陷，仍然可能因为访问控制策略设计不合理而带来严重风险。
+
+访问控制问题的危险之处在于，它往往不是“系统被黑了”，而是“系统本来就允许了不该允许的行为”。这种问题更偏向业务逻辑与权限架构层面，一旦设计失当，造成的后果同样可能非常严重，包括越权操作、敏感数据泄露、误删除关键数据，甚至引发内部人员滥用权限等问题。
+
+例如，在一个电商后台管理系统中，如果只设置了一类“后台操作员”角色，并默认该角色可以操作商品、订单、用户、营销、财务、权限分配等所有功能，那么从表面上看，这种设计似乎并不会直接引发典型的 Web 攻击。但从实际业务管理和企业内控的角度来看，这样的权限划分显然是不合理的。
+
+原因在于，不同岗位的职责本身就应当有所区分。负责商品运营的人员不一定需要查看财务数据，客服人员不应拥有修改系统配置的能力，普通运营人员更不应具备账号权限分配、日志删除等高危操作权限。如果系统将这些能力全部集中到同一类角色中，就会导致权限过大、职责不清、审计困难等问题。一旦账号泄露，或内部人员存在误操作、滥用操作，影响范围也会被显著放大。
+
+因此，在系统设计中，访问控制策略不应仅仅满足“能用”，还应满足最小权限原则、职责分离原则以及便于审计和扩展的要求。常见的访问控制模型包括 RBAC、ABAC、ACL，以及在云平台和 SaaS 系统中经常需要考虑的多租户权限模型。
+
+下面是一个有趣的案例。
+
+这里是登录认证，我们可以看到有两种角色和权限，user和admin
+```java
+    /**
+     * 注册自定义拦截器
+     *
+     * @param registry
+     */
+    protected void addInterceptors(InterceptorRegistry registry) {
+        log.info("开始注册自定义拦截器...");
+        registry.addInterceptor(jwtTokenAdminInterceptor)
+                .addPathPatterns("/admin/**")
+                .excludePathPatterns("/admin/employee/login");
+
+        registry.addInterceptor(jwtTokenUserInterceptor)
+                .addPathPatterns("/user/**")
+                .excludePathPatterns("/user/user/login")
+                .excludePathPatterns("/user/shop/status");
+    }
+```
+然后我们看员工管理模块。
+先不说，存在的水平越权，logout后并没有真正注销`JWT token`的问题。
+我们观察在这个权限机制下，任何一个后台操作员，可以随意禁用，启用其他员工的账号，还可以随意删除别人的账号，创建一个新的账号。这肯定是不太合理的。
+```java
+/**
+ * 员工管理
+ */
+@RestController
+@RequestMapping("/admin/employee")
+@Slf4j
+@Tag(name = "EmployeeController", description = "员工管理")
+public class EmployeeController {
+
+    @Autowired
+    private EmployeeService employeeService;
+    @Autowired
+    private JwtProperties jwtProperties;
+
+    /**
+     * 登录
+     *
+     * @param employeeLoginDTO
+     * @return
+     */
+    @Operation(summary = "登录")
+    @Parameters({
+            @Parameter(name = "employeeLoginDTO", description = "登录信息", required = true)
+    })
+    @PostMapping("/login")
+    public Result<EmployeeLoginVO> login(@RequestBody EmployeeLoginDTO employeeLoginDTO) {
+        log.info("员工登录：{}", employeeLoginDTO);
+
+        Employee employee = employeeService.login(employeeLoginDTO);
+
+        // 登录成功后，生成jwt令牌
+        Map<String, Object> claims = new HashMap<>();
+        claims.put(JwtClaimsConstant.EMP_ID, employee.getId());
+        String token = JwtUtil.createJWT(
+                jwtProperties.getAdminSecretKey(),
+                jwtProperties.getAdminTtl(),
+                claims);
+
+        EmployeeLoginVO employeeLoginVO = EmployeeLoginVO.builder()
+                .id(employee.getId())
+                .userName(employee.getUsername())
+                .name(employee.getName())
+                .token(token)
+                .build();
+
+        return Result.success(employeeLoginVO);
+    }
+
+    /**
+     * 退出
+     *
+     * @return
+     */
+    @PostMapping("/logout")
+    public Result<String> logout() {
+        return Result.success();
+    }
+
+    /**
+     * 新增
+     *
+     * @param employeeDTO
+     * @return
+     */
+    @PostMapping
+    public Result<String> save(@RequestBody EmployeeDTO employeeDTO) {
+        log.info("新增员工：{}", employeeDTO);
+        employeeService.save(employeeDTO);
+        return Result.success();
+    }
+
+    /**
+     * 启用/禁用
+     * 
+     * @param status
+     * @param id
+     * @return Result<String>
+     */
+    @PostMapping("/status/{status}")
+    public Result<String> startOrStop(@PathVariable Integer status, long id) {
+        log.info("员工启用/禁用：{}, {}", status, id);
+        employeeService.startOrStop(status, id);
+        return Result.success();
+    }
+
+    /**
+     * 根据id查询员工
+     * 
+     * @param id
+     * @return Result<Employee>
+     */
+    @GetMapping("/{id}")
+    public Result<Employee> getById(@PathVariable long id) {
+        log.info("根据id查询员工：{}", id);
+        Employee employee = employeeService.getById(id);
+        return Result.success(employee);
+    }
+
+    /**
+     * 修改
+     * 
+     * @param employeeDTO
+     * @return Result<String>
+     */
+    @PutMapping
+    public Result<String> update(@RequestBody EmployeeDTO employeeDTO) {
+        log.info("修改员工：{}", employeeDTO);
+        employeeService.update(employeeDTO);
+        return Result.success();
+    }
+
+}
+```
 
 #### 3.10.1 RBAC(Role-Based Access Control)
 
+RBAC，即基于角色的访问控制，是当前企业系统中最常见的一种权限管理模型。其核心思想不是直接把权限授予用户，而是先定义若干角色，再将权限赋予角色，最后将用户分配到对应角色中。
+
+其基本关系可以概括为：
+```java
+用户（User） → 角色（Role） → 权限（Permission）
+```
+
+在上面一个电商外卖系统里面，合理的设计可能是：
+（1）小店的话至少要区分管理员和普通操作员
+```
+超级管理员：可以管理所有员工账号、角色和系统配置，用于紧急运维或权限调整，日常业务操作不必使用。
+操作员：负责日常业务，如商品、订单、客户服务
+```
+然后在实现方面，不能指望杂spring security的config部分一次配全。比如可以像这样来写
+```java
+@PreAuthorize("hasAuthority('EMPLOYEE_MANAGE')")
+@PostMapping
+public Result<String> save(@RequestBody EmployeeDTO employeeDTO) { ... }
+
+@PreAuthorize("hasAuthority('EMPLOYEE_MANAGE')")
+@PostMapping("/status/{status}")
+public Result<String> startOrStop(@PathVariable Integer status, long id) { ... }
+
+@PreAuthorize("hasAuthority('EMPLOYEE_MANAGE')")
+@PutMapping
+public Result<String> update(@RequestBody EmployeeDTO employeeDTO) { ... }
+
+@PreAuthorize("hasAuthority('EMPLOYEE_VIEW')")
+@GetMapping("/{id}")
+public Result<Employee> getById(@PathVariable long id) { ... }
+```
+对于更大型的电商后台，可能就需要更加复杂的权限设计
+```
+超级管理员
+人事管理员
+审计员
+普通后台操作员
+业务管理员
+权限管理员 / 安全管理员
+……
+```
+
+
+#### 3.10.2 ACL（Access Control List）
+
+即访问控制列表，其核心思想是：在资源对象上直接记录“谁可以做什么”。
+例如，一个文件、一个接口或一条数据记录上，可以明确列出哪些用户可以读取、哪些用户可以修改、哪些用户被拒绝访问。
+
+比如像这个样子
+```
+文件：salary.xlsx
+
+允许：
+- Alice：读/写
+- Bob：只读
+- Charlie：拒绝
+```
+Linux 文件权限其实就是 ACL 的简化版。
+
+
+ACL 的优点是直观、简单，适合资源数量较少、权限关系相对固定的场景。例如操作系统文件权限、某些文档共享系统权限控制等，都可以视为 ACL 的典型应用。
+
+但 ACL 的缺点也很明显：当用户和资源规模增长后，维护成本会迅速上升。特别是在大型业务系统中，如果大量资源都需要分别维护一份访问名单，就很容易变得混乱，而且不利于统一管理。
+
+比如一百万个文件，十万个用户。这个时候每个文件维护一个访问控制列表，而且还巨长……现在，磁盘不用干别的事情了，只需要存一百万个访问控制列表了……
+
+在上面的外卖后台例子里面，能不能够用ACL解决呢？其实也能够的。比如像这个样子
+| 资源   | 用户 | 权限                                    |
+| ---- | -- | ------------------------------------- |
+| 员工管理 | 小明 | view, create, update, enable, disable |
+| 员工管理 | 小红 | view                                  |
+| 员工管理 | 小张 | view                                  |
+| 订单管理 | 小红 | view, update                          |
+| 商品管理 | 小红 | view, update                          |
+| 商品管理 | 小明 | view, create, update, delete          |
 
 
 
-#### 3.10.2 ABAC/ACL
+#### 3.10.3 ABAC（Attribute-Based Access Control）
+
+即基于属性的访问控制，更强调通过规则进行动态授权。ABAC 不再单纯判断“你是谁”，而是进一步判断：
+- 你具有什么属性；
+- 资源具有什么属性；
+- 当前操作是什么；
+- 当前环境是否满足条件。
+这听起来像是一个规则匹配？确实是的，ABAC非常适合做规则匹配
+比如像这个样子：
+```
+允许访问，当：
+- 用户部门 = finance
+- 用户级别 >= P7
+- 时间在工作时间
+- IP 来自公司内网
+```
+```
+{
+  "effect": "allow",
+  "condition": {
+    "department": "finance",
+    "level": "P7+",
+    "time": "9:00-18:00"
+  }
+}
+```
+```
+{
+  "Effect": "Allow",
+  "Action": "s3:GetObject",
+  "Resource": "*",
+  "Condition": {
+    "StringEquals": {
+      "aws:PrincipalTag/Department": "Finance"
+    }
+  }
+}
+```
+
+然后以上面外卖平台的例子来分析
+
+比如我们有这些用户
+- 小明（主管）
+    - 部门：运营
+    - 职位：主管
+    - 门店：全部门店
+
+- 小红（后台打包员）
+    - 部门：仓库
+    - 职位：打包员
+    - 门店：门店 A
+- 小张（骑手管理员）
+    - 部门：配送
+    - 职位：调度员
+    - 门店：门店 B
 
 
-#### 3.10.3 多租户权限
+然后一条规则如下
+```
+规则 1：
+允许操作：view, update, enable/disable
+条件：
+  用户.position == '主管'
+  OR (用户.position == '打包员' AND resource.store == 用户.store AND resource.resource_type == '订单')
+```
+这意味着
+- 小明（主管）可以操作所有门店的员工信息
+- 小红（打包员）不能操作员工信息，只能操作自己门店的订单或配送任务
+
+再比如
+```
+规则 2：
+允许操作：view, update
+条件：
+  用户.department == resource.department
+  AND resource.store == 用户.store
+```
+- 小红只能查看和更新自己门店的订单
+- 小张只能调度自己门店的配送任务
+
+```
+规则 3：
+禁止操作：delete, enable/disable
+条件：
+  resource.sensitive == true
+  AND 用户.seniority < 5
+```
+- 只有资深主管（seniority >= 5）才能进行高风险操作，如删除账号或启用/禁用员工
+
+
+对比来说，三种方案的适配情况如下
+| 特性    | ACL     | RBAC            | ABAC                   |
+| ----- | ------- | --------------- | ---------------------- |
+| 核心思想  | 资源挂名单   | 用户挂角色           | 属性 + 规则                |
+| 权限分配  | 资源 → 用户 | 角色 → 权限，用户 → 角色 | 动态计算                   |
+| 灵活性   | 低       | 中               | 高                      |
+| 可扩展性  | 差       | 好               | 强                      |
+| 适合场景  | 小系统     | 企业系统            | 云原生 / 多租户 / Zero Trust |
+| 动态控制  | 差       | 差               | 强                      |
+| 管理复杂度 | 低       | 中               | 高                      |
+
+
+
+#### 3.10.4 多租户权限
