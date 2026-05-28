@@ -3988,15 +3988,1076 @@ Shiro 的反序列化问题，本质上相当于**给攻击者打开了一扇门
 👉 将其视为一个**潜在高风险入口点**，在审计或整改阶段就进行修复，而不是等到可利用条件齐备。
 
 
-### 3.8 怎么看Spring Security？
+### 3.8 怎么看Spring Security部分的代码？
+
+当然，我得说spring security看起来有些时候晕晕的，它对于很多安全机制都存在一些内置好的行为。
+
+这会导致，有些时候，你以为它没有做，其实它做了。另一些时候，你以为它做了，实际上后面的逻辑被覆盖了的不幸情况。
+
+因此我们还是需要比较深入地去学习一下。
+
+Spring Security 5.7 之后推荐使用基于 Bean 的 Lambda 写法（Fluent API 链式写法），这种写法可读性更强且更易扩展，虽然不习惯流式写法的人可能一开始会有些困惑。一个简单的例子如下：
+
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/public/**").permitAll()  // 公开接口
+                .anyRequest().authenticated()              // 其他请求需要登录
+            )
+            .formLogin(withDefaults())                       // 使用默认表单登录
+            .httpBasic(withDefaults());                      // 支持 HTTP Basic
+        return http.build();
+    }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();
+    }
+}
+```
+在这个写法里面
+1. `http.authorizeHttpRequests(auth -> auth ... )`这里通过 Lambda 接口配置授权规则。
+2. `requestMatchers("/public/**").permitAll()`匹配 /public/** 路径，允许所有访问。
+3. `anyRequest().authenticated()`其他请求必须登录。
+4. `formLogin(withDefaults())`和`httpBasic(withDefaults())`启用默认的登录方式（表单和 HTTP Basic）。
+
+>`HttpSecurity`对象是整个安全配置的入口，每个配置方法都会返回同一个链对象，使得安全规则按顺序生效。
+
+另外为了认证，还需要提供用户信息和密码编码
+```java
+@Service
+public class MyUserDetailsService implements UserDetailsService {
+
+    @Override
+    public UserDetails loadUserByUsername(String username) throws UsernameNotFoundException {
+        // 这里可以读取数据库、配置文件、Redis、API等
+        Optional<UserEntity> user = userRepository.findByUsername(username);
+        if(user.isEmpty()) throw new UsernameNotFoundException(username);
+
+        return User.builder()
+                   .username(user.get().getUsername())
+                   .password(user.get().getPassword())
+                   .roles(user.get().getRoles().toArray(new String[0]))
+                   .build();
+    }
+}
+```
+这个东西是干什么的？看起来好像是在某个数据资源里面查用户信息，那……我需要在哪里调用它呢？
+
+
+实际上，spring security在为我们做认证的时候，大概逻辑是这样的
+```java
+用户输入用户名+密码
+     ↓
+UserDetailsService.loadUserByUsername
+     ↓
+PasswordEncoder.matches
+     ↓
+登录成功 / 登录失败
+```
+
+即：UserDetailsService 用于根据用户名加载用户信息，Spring Security 会在登录认证时自动调用它，因此开发者不需要手动调用，只需提供 Bean 即可。
+
+那么，其实像`PasswordEncoder()`也是如此被调用的。它在这个地方启动了一个密码比对的作用。需要注意的一点是，`PasswordEncoder()`默认使用的是Bcrypt，如果为了适配老系统，或者其他的哈希，这个时候你可能就要重写一个`PawwordEncoder()`了，比如这个样子。新项目一般不建议这样。
+```java
+public class MyPasswordEncoder implements PasswordEncoder {
+    @Override
+    public String encode(CharSequence rawPassword) {
+        // 你自己的加密逻辑
+    }
+
+    @Override
+    public boolean matches(CharSequence rawPassword, String encodedPassword) {
+        // 你自己的比对逻辑
+    }
+}
+```
+这个地方的原理就是，Spring的你把某个接口的实现注册成Bean，它在需要的时候自动注入使用。也就是说，只要容器里有你这个 UserDetailsService Bean，Spring Security 的认证组件就会拿来用。
+比如我来看spring security（6.0）源码里面是这样的，在DaoAuthenticationProvide类下大概流程是：
+1. 根据用户名查用户。这里有一个有趣的东西是`prepareTimingAttackProtection();`，这个是用来防时序攻击的，即准备一个假的已编码的密码。后面哪怕没有这个用户，也会做一次密码校验。避免攻击者通过结果返回时间试探这个账号是否存在。
+```java
+	@Override
+	protected final UserDetails retrieveUser(String username, UsernamePasswordAuthenticationToken authentication)
+			throws AuthenticationException {
+		prepareTimingAttackProtection();
+		try {
+			UserDetails loadedUser = this.getUserDetailsService().loadUserByUsername(username);
+			if (loadedUser == null) {
+				throw new InternalAuthenticationServiceException(
+						"UserDetailsService returned null, which is an interface contract violation");
+			}
+			return loadedUser;
+		}
+		catch (UsernameNotFoundException ex) {
+			mitigateAgainstTimingAttack(authentication);
+			throw ex;
+		}
+		catch (InternalAuthenticationServiceException ex) {
+			throw ex;
+		}
+		catch (Exception ex) {
+			throw new InternalAuthenticationServiceException(ex.getMessage(), ex);
+		}
+	}
+```
+2. 对“用户输入的密码”和“数据库中的密码”做校验，先判断有没有密码，然后取出前端传来的密码`String presentedPassword = authentication.getCredentials().toString();`，这个地方的`presentedPassword`就是用户这次登录输入的明文密码，最后通过`passwordEncoder.get().matches()`进行匹配
+```java
+	@Override
+	protected void additionalAuthenticationChecks(UserDetails userDetails,
+			UsernamePasswordAuthenticationToken authentication) throws AuthenticationException {
+		if (authentication.getCredentials() == null) {
+			this.logger.debug("Failed to authenticate since no credentials provided");
+			throw new BadCredentialsException(this.messages
+				.getMessage("AbstractUserDetailsAuthenticationProvider.badCredentials", "Bad credentials"));
+		}
+		String presentedPassword = authentication.getCredentials().toString();
+		if (!this.passwordEncoder.get().matches(presentedPassword, userDetails.getPassword())) {
+			this.logger.debug("Failed to authenticate since password does not match stored value");
+			throw new BadCredentialsException(this.messages
+				.getMessage("AbstractUserDetailsAuthenticationProvider.badCredentials", "Bad credentials"));
+		}
+	}
+```
+3. 认证成功后，构造最终登录成功的 Authentication 对象。但它多做了一件事：检查是否需要升级密码编码，然后再去调用父类逻辑`return super.createSuccessAuthentication(principal, authentication, user);`
+```java
+	@Override
+	protected Authentication createSuccessAuthentication(Object principal, Authentication authentication,
+			UserDetails user) {
+		Assert.notNull(authentication.getCredentials(), "Authentication.getCredentials() cannot be null");
+		String presentedPassword = authentication.getCredentials().toString();
+		boolean isPasswordCompromised = this.compromisedPasswordChecker != null
+				&& this.compromisedPasswordChecker.check(presentedPassword).isCompromised();
+		if (isPasswordCompromised) {
+			throw new CompromisedPasswordException("The provided password is compromised, please change your password");
+		}
+		String existingEncodedPassword = user.getPassword();
+		boolean upgradeEncoding = existingEncodedPassword != null
+				&& !Objects.equals(this.userDetailsPasswordService, UserDetailsPasswordService.NOOP)
+				&& this.passwordEncoder.get().upgradeEncoding(existingEncodedPassword);
+		if (upgradeEncoding) {
+			String newPassword = this.passwordEncoder.get().encode(presentedPassword);
+			user = this.userDetailsPasswordService.updatePassword(user, newPassword);
+		}
+		return super.createSuccessAuthentication(principal, authentication, user);
+	}
+```
+可以基于这个去理解，其实很多步骤spring security已经帮我们做了
+
+
+
+>题外话是，我们经常会建议使用更高级的密码哈希算法，比如 Bcrypt。这里也顺便说明一下 Bcrypt 的原理：它会自动生成随机盐（salt），并把盐一起编码进最终结果中。后续验证密码时，再从结果中读取盐并重新计算哈希。因此，Bcrypt 是专门为密码存储设计的算法。
+>所以一个容易忽略的点是：当我们说“改用 Bcrypt”时，通常不需要再额外实现“加盐”步骤，因为 Bcrypt 本身已经自动完成了。
+>不过 Bcrypt 并不会自动处理“胡椒（pepper）”。如果系统需要 pepper，一般还是需要开发者自行实现，并且要注意 pepper 的保密，通常不会和数据库放在一起。
+>类似地，Argon2 和 Scrypt 也都具有自动加盐机制。
+>另外值得一提的是，Bcrypt、Argon2 和 Scrypt 都属于“慢速哈希（slow hashing）”。但这里的“慢”和我们平时理解的“性能差”不太一样。
+>比如 RSA 的慢，往往是因为计算本身复杂，我们通常希望它更快；而密码哈希算法的慢，则是有意设计出来的，用来提高暴力破解和字典攻击的成本。
+>其中 Argon2 和 Scrypt 更进一步，它们不仅故意增加计算时间，还会在计算过程中占用大量内存（memory-hard），从而降低 GPU 或 ASIC 大规模并行破解的效率。
+>不过这也意味着，在选择密码哈希算法时，需要在安全性与资源消耗之间做平衡。
+>如果项目安全要求较高，并且希望抵抗 GPU 并行破解，那么 Argon2 通常是更现代的选择；而如果项目资源有限、兼容性要求高，或者认证请求量较大，那么 Bcrypt 往往会是更实际的方案。
+
+在这个样例之后，我们再来看，spring security的核心架构
+
+```code
+HTTP Request
+     │
+FilterChainProxy
+     │
+SecurityFilterChain ──> AuthenticationFilter → AuthorizationFilter → ExceptionTranslationFilter → …
+```
+其中：
+- FilterChainProxy：拦截所有 HTTP 请求，按顺序执行多个 SecurityFilter。
+- SecurityFilterChain：每条链负责匹配特定请求路径，执行认证和授权逻辑。
+- AuthenticationManager & AuthenticationProvider：管理和验证用户身份。
+- AuthorizationManager / 授权策略：决定用户是否有权访问特定资源。
+- UserDetailsService / ReactiveUserDetailsService：提供用户数据和角色信息。
+- PasswordEncoder：密码加密和验证工具。
+
+
+接下来我们从一些更加复杂的场景里学习spring security的配置，这个地方只是展示，配置是怎样的，帮助我们理解这个部分的逻辑。不会展示很多问题代码和要关注的审计点。
+
+#### spring security的配置样例
+
+**情景一：使用表单登录**
+```java
+@Configuration
+@EnableWebSecurity
+@EnableGlobalMethodSecurity(prePostEnabled = true) // 开启方法级权限
+public class SecurityConfig {
+
+    @Value("${app.security.remember-me-key}")
+    private String rememberMeKey;
+
+    @Value("${app.security.allowed-origins}")
+    private String allowedOrigins;
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    /**
+     * 从数据库加载用户 (示例接口，此处仅给出签名)
+     */
+    @Bean
+    public UserDetailsService userDetailsService(UserRepository userRepository) {
+        return username -> userRepository.findByUsername(username)
+            .map(user -> org.springframework.security.core.userdetails.User.builder()
+                .username(user.getUsername())
+                .password(user.getPassword())
+                .roles(user.getRoles().stream()
+                    .map(Role::getName)
+                    .toArray(String[]::new))
+                .accountLocked(user.isLocked())
+                .disabled(!user.isEnabled())
+                .build())
+            .orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
+    }
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http
+            // ===== 强制 HTTPS =====
+            .requiresChannel(channel -> channel
+                .anyRequest().requiresSecure()
+            )
+
+            // ===== 安全响应头 =====
+            .headers(headers -> headers
+                .xssProtection(xss -> xss
+                    .block(true))                         // X-XSS-Protection
+                .contentSecurityPolicy(csp -> csp
+                    .policyDirectives("script-src 'self'")) // CSP 基本策略
+                .frameOptions(frame -> frame
+                    .deny())                               // X-Frame-Options: DENY
+                .httpStrictTransportSecurity(hsts -> hsts  // HSTS
+                    .includeSubDomains(true)
+                    .maxAgeInSeconds(31536000))
+                .contentTypeOptions()                      // X-Content-Type-Options: nosniff
+                .referrerPolicy(referrer -> referrer
+                    .policy(ReferrerPolicy.SAME_ORIGIN))   // Referrer-Policy
+            )
+
+            // ===== CORS（前后端分离时必须） =====
+            .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+
+            // ===== CSRF 双向保护 =====
+            .csrf(csrf -> csrf
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse()) // JS 可读
+                .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())     // 默认从请求头读取
+                .ignoringRequestMatchers("/api/public/**") // 公开 API 可忽略
+            )
+
+            // ===== 授权规则 =====
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/", "/home", "/login", "/error",
+                                 "/css/**", "/js/**", "/images/**",
+                                 "/api/public/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .requestMatchers("/user/**").hasAnyRole("USER", "ADMIN")
+                .anyRequest().authenticated()
+            )
+
+            // ===== 表单登录增强 =====
+            .formLogin(form -> form
+                .loginPage("/login")
+                .loginProcessingUrl("/do-login")
+                .successHandler(authenticationSuccessHandler())   // 自定义成功处理
+                .failureHandler(authenticationFailureHandler())   // 自定义失败处理
+                .permitAll()
+            )
+
+            // ===== 记住我（密钥外部化） =====
+            .rememberMe(remember -> remember
+                .key(rememberMeKey)
+                .tokenValiditySeconds(7 * 24 * 60 * 60)
+                .rememberMeParameter("remember-me")
+                .userDetailsService(userDetailsService(null))  // 需注入真实 Bean
+                .authenticationSuccessHandler(rememberMeSuccessHandler())
+            )
+
+            // ===== 退出登录 =====
+            .logout(logout -> logout
+                .logoutUrl("/do-logout")
+                .logoutSuccessHandler(logoutSuccessHandler())  // 自定义成功处理
+                .invalidateHttpSession(true)
+                .clearAuthentication(true)
+                .deleteCookies("JSESSIONID", "XSRF-TOKEN", "remember-me")
+            )
+
+            // ===== 异常处理 =====
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint(authenticationEntryPoint())   // 未登录
+                .accessDeniedHandler(accessDeniedHandler())             // 权限不足
+            )
+
+            // ===== 会话管理（Redis 持久化） =====
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+                .maximumSessions(1)
+                .maxSessionsPreventsLogin(false)
+                .expiredUrl("/login?expired=true")
+                .sessionRegistry(sessionRegistry())
+            );
+
+        return http.build();
+    }
+
+    // ========== 以下为辅助 Bean ==========
+
+    @Bean
+    public SessionRegistry sessionRegistry() {
+        return new SessionRegistryImpl();
+    }
+
+    @Bean
+    public HttpSessionEventPublisher httpSessionEventPublisher() {
+        return new HttpSessionEventPublisher();
+    }
+
+    private CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOrigins(List.of(allowedOrigins));  // 不要用 "*"
+        config.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setAllowCredentials(true); // 允许 Cookie
+        config.setMaxAge(3600L);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", config);
+        return source;
+    }
+
+    // ========== 自定义成功/失败处理器（审计日志 + 响应） ==========
+
+    private AuthenticationSuccessHandler authenticationSuccessHandler() {
+        return (request, response, authentication) -> {
+            // 1. 记录审计日志
+            log.info("User [{}] logged in from IP {}",
+                     authentication.getName(), request.getRemoteAddr());
+            // 2. 重置失败计数（假设有 Redis 计数器）
+            // 3. 判断请求类型，决定响应
+            if (isAjaxRequest(request)) {
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":200,\"message\":\"Login success\"}");
+            } else {
+                new SavedRequestAwareAuthenticationSuccessHandler()
+                    .onAuthenticationSuccess(request, response, authentication);
+            }
+        };
+    }
+
+    private AuthenticationFailureHandler authenticationFailureHandler() {
+        return (request, response, exception) -> {
+            // 1. 记录失败日志
+            log.warn("Login failed: {}", exception.getMessage());
+            // 2. 增加失败计数，若超过阈值则锁定账户（在 UserDetailsService 中检查 locked）
+            // 3. 返回友好错误
+            if (isAjaxRequest(request)) {
+                response.setStatus(401);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":401,\"message\":\"Bad credentials\"}");
+            } else {
+                response.sendRedirect("/login?error=" + exception.getClass().getSimpleName());
+            }
+        };
+    }
+
+    private AuthenticationEntryPoint authenticationEntryPoint() {
+        return (request, response, authException) -> {
+            if (isAjaxRequest(request)) {
+                response.setStatus(401);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":401,\"message\":\"Unauthorized\"}");
+            } else {
+                response.sendRedirect("/login");
+            }
+        };
+    }
+
+    private AccessDeniedHandler accessDeniedHandler() {
+        return (request, response, accessDeniedException) -> {
+            if (isAjaxRequest(request)) {
+                response.setStatus(403);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":403,\"message\":\"Forbidden\"}");
+            } else {
+                response.sendRedirect("/403");
+            }
+        };
+    }
+
+    private LogoutSuccessHandler logoutSuccessHandler() {
+        return (request, response, authentication) -> {
+            if (authentication != null) {
+                log.info("User [{}] logged out", authentication.getName());
+            }
+            if (isAjaxRequest(request)) {
+                response.setStatus(200);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":200,\"message\":\"Logout success\"}");
+            } else {
+                response.sendRedirect("/login?logout");
+            }
+        };
+    }
+
+    private AuthenticationSuccessHandler rememberMeSuccessHandler() {
+        // 可复用上面的 successHandler
+        return authenticationSuccessHandler();
+    }
+
+    // 判断 Ajax 请求的辅助方法
+    private boolean isAjaxRequest(HttpServletRequest request) {
+        return "XMLHttpRequest".equals(request.getHeader("X-Requested-With"))
+            || request.getHeader("Accept") != null
+               && request.getHeader("Accept").contains("application/json");
+    }
+
+    private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
+}
+```
+
+
+**情景二：使用OAuth2登录**
+首先是application.yaml的配置
+```yaml
+spring:
+  security:
+    oauth2:
+      client:
+        registration:
+          google:
+            client-id: ${GOOGLE_CLIENT_ID}
+            client-secret: ${GOOGLE_CLIENT_SECRET}  # 绝不可明文硬编码
+            scope: openid, profile, email
+            # redirect-uri 使用模板，不要写死域名
+            redirect-uri: "{baseScheme}://{baseHost}{basePort}/{basePath}/login/oauth2/code/{registrationId}"
+        provider:
+          google:
+            # issuer-uri 由 Spring 自动推断
+  session:
+    store-type: redis           # 持久化会话到 Redis
+    redis:
+      flush-mode: on_save
+      namespace: spring:session
+
+server:
+  forward-headers-strategy: framework   # 配合反向代理获取正确 Scheme
+
+app:
+  security:
+    allowed-origins: https://your-frontend.com   # 前端域名
+```
+核心配置类
+```java
+@Configuration
+@EnableWebSecurity
+@EnableGlobalMethodSecurity(prePostEnabled = true) // 开启方法级权限
+public class SecurityConfig {
+
+    @Value("${app.security.allowed-origins}")
+    private String allowedOrigins;
+
+    // ----- 密码编码器（用于本地用户密码） -----
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    // ----- OAuth2 用户信息服务（真正映射到本地数据库） -----
+    @Bean
+    public OAuth2UserService<OAuth2UserRequest, OAuth2User> oAuth2UserService(
+            UserRepository userRepository,
+            PasswordEncoder passwordEncoder) {
+        DefaultOAuth2UserService delegate = new DefaultOAuth2UserService();
+
+        return userRequest -> {
+            // 1. 从第三方加载用户信息
+            OAuth2User oauth2User = delegate.loadUser(userRequest);
+
+            String registrationId = userRequest.getClientRegistration().getRegistrationId();
+            String email = oauth2User.getAttribute("email");
+            String name = oauth2User.getAttribute("name");
+
+            // 2. 查找或创建本地用户
+            User user = userRepository.findByEmail(email)
+                .orElseGet(() -> createNewUser(userRequest, oauth2User, passwordEncoder));
+
+            // 3. 检查用户是否被锁定
+            if (user.isLocked()) {
+                throw new LockedException("Account is locked");
+            }
+
+            // 4. 返回自定义的 OAuth2User（包含本地角色与权限）
+            return new CustomOAuth2User(user, oauth2User.getAttributes());
+        };
+    }
+
+    // ----- 核心安全过滤器链 -----
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http,
+                                                   OAuth2UserService<OAuth2UserRequest, OAuth2User> oAuth2UserService) throws Exception {
+        http
+
+            // ===== 1. 强制 HTTPS =====
+            .requiresChannel(channel -> channel
+                .anyRequest().requiresSecure()
+            )
+
+            // ===== 2. 安全响应头 =====
+            .headers(headers -> headers
+                .contentSecurityPolicy(csp -> csp
+                    .policyDirectives("script-src 'self'"))
+                .frameOptions().deny()
+                .httpStrictTransportSecurity(hsts -> hsts
+                    .includeSubDomains(true)
+                    .maxAgeInSeconds(31536000))
+                .contentTypeOptions()  // X-Content-Type-Options: nosniff
+                .referrerPolicy(referrer -> referrer
+                    .policy(ReferrerPolicy.SAME_ORIGIN))
+                .permissionsPolicy(permissions -> permissions
+                    .policy("geolocation=(), microphone=(), camera=()"))
+            )
+
+            // ===== 3. CORS（适配前后端分离） =====
+            .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+
+            // ===== 4. CSRF 防护 =====
+            .csrf(csrf -> csrf
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+                // OAuth2 回调端点默认已受 state 保护，可忽略 CSRF token 校验
+                .ignoringRequestMatchers("/login/oauth2/code/**")
+            )
+
+            // ===== 5. 会话管理（Redis 持久化） =====
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+                .sessionFixation().migrateSession()  // 防护 session 固定攻击
+                .maximumSessions(1)
+                .maxSessionsPreventsLogin(true)
+                .expiredUrl("/login?expired=true")
+                .sessionRegistry(sessionRegistry())
+            )
+
+            // ===== 6. OAuth2 登录（增强） =====
+            .oauth2Login(oauth2 -> oauth2
+                .loginPage("/login")
+                .defaultSuccessUrl("/dashboard", true)
+
+                // ★ 防止开放重定向攻击：限制 success 后的跳转目标
+                .successHandler(oAuth2AuthenticationSuccessHandler())
+
+                .failureHandler(oAuth2AuthenticationFailureHandler())
+
+                .userInfoEndpoint(userInfo -> userInfo
+                    .userService(oAuth2UserService)
+                )
+
+                // ★ 可选的：限制 OAuth2 客户端注册 ID（防止未注册客户端）
+                // .clientRegistrationRepository(...)
+            )
+
+            // ===== 7. 注销（含 OAuth2 token 撤销） =====
+            .logout(logout -> logout
+                .logoutUrl("/do-logout")
+                .logoutSuccessHandler(oAuth2LogoutSuccessHandler())
+                .invalidateHttpSession(true)
+                .clearAuthentication(true)
+                .deleteCookies("JSESSIONID", "XSRF-TOKEN")
+            )
+
+            // ===== 8. 授权规则 =====
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/", "/login", "/error", "/webjars/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated()
+            )
+
+            // ===== 9. 异常处理 =====
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint(oAuth2AuthenticationEntryPoint())
+                .accessDeniedHandler(oAuth2AccessDeniedHandler())
+            );
+
+        return http.build();
+    }
+
+    // ========== 辅助 Bean ==========
+
+    @Bean
+    public SessionRegistry sessionRegistry() {
+        return new SessionRegistryImpl();
+    }
+
+    @Bean
+    public HttpSessionEventPublisher httpSessionEventPublisher() {
+        return new HttpSessionEventPublisher();
+    }
+
+    // ========== 自定义 Handler ==========
+
+    private AuthenticationSuccessHandler oAuth2AuthenticationSuccessHandler() {
+        return (request, response, authentication) -> {
+            // 审计日志
+            log.info("OAuth2 login success: {} from provider {}",
+                     authentication.getName(),
+                     ((OAuth2AuthenticationToken) authentication).getAuthorizedClientRegistrationId());
+
+            // 重置登录失败计数器（如果实现了）
+            // loginAttemptService.loginSucceeded(authentication.getName());
+
+            // 统一响应（Ajax / 页面）
+            if (isAjaxRequest(request)) {
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":200,\"message\":\"login ok\"}");
+                return;
+            }
+            // 安全跳转：只允许内部 URL，防止 open redirect
+            String targetUrl = request.getParameter("redirect_uri");
+            if (targetUrl != null && targetUrl.startsWith("/")) {
+                response.sendRedirect(targetUrl);
+            } else {
+                response.sendRedirect("/dashboard");
+            }
+        };
+    }
+
+    private AuthenticationFailureHandler oAuth2AuthenticationFailureHandler() {
+        return (request, response, exception) -> {
+            log.warn("OAuth2 login failed: {} - {}", exception.getClass().getSimpleName(), exception.getMessage());
+
+            if (isAjaxRequest(request)) {
+                response.setStatus(401);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":401,\"message\":\"" + exception.getMessage() + "\"}");
+                return;
+            }
+            response.sendRedirect("/login?error=" + exception.getClass().getSimpleName());
+        };
+    }
+
+    private LogoutSuccessHandler oAuth2LogoutSuccessHandler() {
+        return (request, response, authentication) -> {
+            if (authentication != null) {
+                // 审计日志
+                log.info("User {} logged out", authentication.getName());
+
+                // 如果有 OAuth2 token，可调用 provider 撤销端点（可选）
+                // revokedTokenService.revoke(authentication);
+            }
+
+            if (isAjaxRequest(request)) {
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":200,\"message\":\"logged out\"}");
+                return;
+            }
+            response.sendRedirect("/login?logout");
+        };
+    }
+
+    private AuthenticationEntryPoint oAuth2AuthenticationEntryPoint() {
+        return (request, response, authException) -> {
+            // 让 OAuth2 自动重定向到 provider 登录页面
+            // 对于 Ajax 请求，返回 401
+            if (isAjaxRequest(request)) {
+                response.setStatus(401);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":401,\"message\":\"not authenticated\"}");
+                return;
+            }
+            // 默认 Spring Security OAuth2 会处理重定向，此处保持默认
+            // 但如果是自定义登录页，可 redirect
+            response.sendRedirect("/login");
+        };
+    }
+
+    private AccessDeniedHandler oAuth2AccessDeniedHandler() {
+        return (request, response, accessDeniedException) -> {
+            if (isAjaxRequest(request)) {
+                response.setStatus(403);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"code\":403,\"message\":\"access denied\"}");
+                return;
+            }
+            response.sendRedirect("/403");
+        };
+    }
+
+    // ----- CORS 配置 -----
+    private CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOrigins(List.of(allowedOrigins));  // 明确写出前端域名
+        config.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setAllowCredentials(true);
+        config.setMaxAge(3600L);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", config);
+        return source;
+    }
+
+    // ----- 辅助方法 -----
+    private boolean isAjaxRequest(HttpServletRequest request) {
+        return "XMLHttpRequest".equals(request.getHeader("X-Requested-With"))
+            || (request.getHeader("Accept") != null
+                && request.getHeader("Accept").contains("application/json"));
+    }
+
+    private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
+}
+```
+
+**情景三：表单+JWT登录**
+```yaml
+app:
+  jwt:
+    secret: ${JWT_SECRET:changeMeInProdToAStrongSecret}   # 至少 256 位密钥，生产用环境变量
+    expiration-ms: 3600000                                 # 1 小时
+  security:
+    allowed-origins: https://your-frontend.com             # 前端域名
+
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/db?useSSL=true
+    username: ${DB_USER}
+    password: ${DB_PASS}
+
+server:
+  forward-headers-strategy: framework
+  ssl:
+    enabled: true   # 生产必须开启 HTTPS
+```
+核心配置类
+```java
+@Bean
+public SecurityFilterChain securityFilterChain(HttpSecurity http,
+                                               JwtTokenProvider jwtTokenProvider) throws Exception {
+    http
+        .requiresChannel(channel -> channel.anyRequest().requiresSecure())
+        .headers(headers -> headers
+            .frameOptions().deny()
+            .httpStrictTransportSecurity(hsts -> hsts.includeSubDomains(true).maxAgeInSeconds(31536000))
+            .contentSecurityPolicy("script-src 'self'")
+            .contentTypeOptions()
+        )
+        .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+        .csrf(csrf -> csrf.disable())                 // 无状态 JWT 不需要 CSRF
+        .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+
+        // ★ 使用默认的表单登录过滤器
+        .formLogin(form -> form
+            .loginProcessingUrl("/api/auth/login")       // 登录端点
+            .successHandler(new AuthenticationSuccessHandler() {
+                @Override
+                public void onAuthenticationSuccess(HttpServletRequest request,
+                                                    HttpServletResponse response,
+                                                    Authentication authentication) throws IOException {
+                    // 1. 生成 JWT
+                    String token = jwtTokenProvider.generateToken(authentication);
+                    // 2. 设置响应头
+                    response.setHeader("Authorization", "Bearer " + token);
+                    // 3. 返回 JSON
+                    response.setContentType("application/json;charset=UTF-8");
+                    response.getWriter().write("{\"token\":\"" + token + "\"}");
+                }
+            })
+            .failureHandler(new AuthenticationFailureHandler() {
+                @Override
+                public void onAuthenticationFailure(HttpServletRequest request,
+                                                    HttpServletResponse response,
+                                                    AuthenticationException exception) throws IOException {
+                    response.setStatus(401);
+                    response.setContentType("application/json;charset=UTF-8");
+                    response.getWriter().write("{\"error\":\"Bad credentials\"}");
+                }
+            })
+            .permitAll()
+        )
+
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers("/api/auth/**").permitAll()
+            .requestMatchers("/admin/**").hasRole("ADMIN")
+            .anyRequest().authenticated()
+        )
+
+        .exceptionHandling(ex -> ex
+            .authenticationEntryPoint((request, response, authException) -> {
+                response.setStatus(401);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"error\":\"Unauthorized\"}");
+            })
+            .accessDeniedHandler((request, response, accessDeniedException) -> {
+                response.setStatus(403);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"error\":\"Forbidden\"}");
+            })
+        )
+
+        // ★ JWT 鉴权过滤器仍需保留（用于后续请求校验 Token）
+        .addFilterAfter(new JwtTokenAuthenticationFilter(jwtTokenProvider, userDetailsService),
+                        UsernamePasswordAuthenticationFilter.class);
+
+    return http.build();
+}
+```
+JWT鉴权过滤器
+```java
+public class JwtTokenAuthenticationFilter extends OncePerRequestFilter {
+
+    private final JwtTokenProvider jwtTokenProvider;
+    private final UserDetailsService userDetailsService;
+
+    public JwtTokenAuthenticationFilter(JwtTokenProvider jwtTokenProvider,
+                                        UserDetailsService userDetailsService) {
+        this.jwtTokenProvider = jwtTokenProvider;
+        this.userDetailsService = userDetailsService;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain filterChain)
+            throws ServletException, IOException {
+        String token = resolveToken(request);
+
+        if (token != null && jwtTokenProvider.validateToken(token)) {
+            String username = jwtTokenProvider.getUsernameFromToken(token);
+            UserDetails userDetails = userDetailsService.loadUserByUsername(username);
+            UsernamePasswordAuthenticationToken authentication =
+                    new UsernamePasswordAuthenticationToken(userDetails, null, userDetails.getAuthorities());
+            authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+            SecurityContextHolder.getContext().setAuthentication(authentication);
+        }
+        filterChain.doFilter(request, response);
+    }
+
+    private String resolveToken(HttpServletRequest request) {
+        String bearerToken = request.getHeader("Authorization");
+        if (bearerToken != null && bearerToken.startsWith("Bearer ")) {
+            return bearerToken.substring(7);
+        }
+        return null;
+    }
+}
+```
+
+
+在接下来的场景之中，我们就不再提供全量的代码了，注意关注不同登录场景之下，SecurityFilterChain是怎么组织的。
+
+**情景四：更复合一点的例子，表单+短信验证码+OAuth2**
+
+```java
+@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http
+            // 1. 基础安全设置（所有认证方式共享）
+            .requiresChannel(channel -> channel.anyRequest().requiresSecure())
+            .headers(headers -> headers.frameOptions().deny().httpStrictTransportSecurity(...))
+            .cors(...)
+            .csrf(csrf -> csrf.disable())  // 无状态或使用 JWT 时可置 disable
+            .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .exceptionHandling(ex -> ex.authenticationEntryPoint(...).accessDeniedHandler(...))
+
+            // 2. 授权规则（所有路径统一放行）
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/api/login/**", "/login/**", "/webjars/**").permitAll()
+                .anyRequest().authenticated()
+            )
+
+            // ----- 3. 表单登录 -----
+            .formLogin(form -> form
+                .loginProcessingUrl("/api/login/form")   // 指定表单提交端点
+                .successHandler(jwtSuccessHandler())      // 返回 JWT
+                .failureHandler(jsonFailureHandler())
+                .permitAll()
+            )
+
+            // ----- 4. OAuth2 登录 -----
+            .oauth2Login(oauth2 -> oauth2
+                .loginPage("/api/login/oauth2")           // 可选：自定义跳转页面
+                .authorizationEndpoint(auth -> auth
+                    .baseUri("/api/login/oauth2/authorize"))  // 发起 OAuth2 授权请求的端点
+                .redirectionEndpoint(redir -> redir
+                    .baseUri("/api/login/oauth2/callback/*")) // 回调端点
+                .successHandler(jwtSuccessHandler())
+                .failureHandler(jsonFailureHandler())
+                .userInfoEndpoint(userInfo -> userInfo
+                    .userService(customOAuth2UserService()))
+            )
+
+            // ----- 5. 短信验证码登录（自定义过滤器） -----
+            .addFilterBefore(smsAuthenticationFilter(), UsernamePasswordAuthenticationFilter.class);
+            // 注意：将 SMS 过滤器放在表单过滤器之前，避免路径混淆
+
+        return http.build();
+    }
+
+    // 自定义短信验证码过滤器（只处理 POST /api/login/sms）
+    private SmsAuthenticationFilter smsAuthenticationFilter() {
+        SmsAuthenticationFilter filter = new SmsAuthenticationFilter();
+        filter.setFilterProcessesUrl("/api/login/sms");  // 只处理该路径
+        filter.setAuthenticationSuccessHandler(jwtSuccessHandler());
+        filter.setAuthenticationFailureHandler(jsonFailureHandler());
+        return filter;
+    }
+
+    // 自定义短信 Provider（与 SmsAuthenticationFilter 配合）
+    @Bean
+    public SmsAuthenticationProvider smsAuthenticationProvider() {
+        return new SmsAuthenticationProvider(smsService());
+    }
+}
+```
+这个过滤链顺序如下：
+```java
+SecurityContextPersistenceFilter
+  → SmsAuthenticationFilter            (addFilterBefore UsernamePasswordAuthenticationFilter)
+      → UsernamePasswordAuthenticationFilter    (处理表单登录)
+          → OAuth2LoginAuthenticationFilter     (处理 OAuth2 回调)
+              → ExceptionTranslationFilter
+                  → FilterSecurityInterceptor
+```
+比如一个需要短信验证的请求到这里来了，故事是这样的：
+```
+请请求 POST /api/login/sms
+   ↓
+SecurityContextHolderFilter —— 恢复 SecurityContext（可能为空）
+   ↓
+SmsAuthenticationFilter —— 匹配路径，执行短信认证
+   ↓（认证成功，设置 SecurityContext）
+UsernamePasswordAuthenticationFilter —— 路径不匹配，跳过
+   ↓
+OAuth2LoginAuthenticationFilter —— 路径不匹配，跳过
+   ↓
+ExceptionTranslationFilter —— 没有异常，跳过
+   ↓
+FilterSecurityInterceptor —— 检查授权（SecurityContext 已有用户，放行）
+```
+
+#### 再讨论常见的一些安全问题
+
+1. authorizeHttpRequests的顺序
+
+authorizeHttpRequests() 中的规则必须按“从最严格到最宽松”的顺序书写。
+
+因为Spring Security 会从上到下依次匹配，❗**一旦某条规则匹配，就执行该规则对应的权限要求，后续规则不再生效**。如果顺序不当，严格规则会被宽松规则“覆盖”，导致预期外的越权。
+
+```java
+.authorizeHttpRequests(auth -> auth
+    .requestMatchers("/admin/**").hasRole("ADMIN")   // 规则 1
+    .requestMatchers("/home/**").hasAnyRole("USER","ADMIN") //规则2
+    .requestMatchers("/public/**", "/login", "/error").permitAll() // 规则 3
+    .anyRequest().authenticated()                    // 规则 4（兜底）
+)
+```
+
+比如像这样错的就很夸张了，当然通常也没有人这样写。审计的时候，可能关注一些不同规则和路径顺序的合理性，然后在有测试账号的时候，关注一下测试账号权限放的位置是否合理。
+```java
+.authorizeHttpRequests(auth -> auth
+    .requestMatchers("/**").permitAll()               // 规则 1：通配所有路径
+    .requestMatchers("/admin/**").hasRole("ADMIN")    // 规则 2：永远不会执行
+    .anyRequest().authenticated()                     // 规则 3：同样不会执行
+)
+```
+
+再像这样，也不太合适。可能在刚开始使用的时候，看起来没有什么问题。但是如果后面添加了新的接口，这个接口会是默认公开的。如果此时，开发者只记得加接口，忘记加规则。或者更糟糕一点，之前写配置的人此时已经不在原来的项目组，交接的时候，这里可能只是一个“小问题”，至少不是天天要看的业务问题，那就灾难性了。
+```java
+.authorizeHttpRequests(auth -> auth
+    .requestMatchers("/admin/**").hasRole("ADMIN")
+    .anyRequest().permitAll()            // 所有其他路径都公开
+)
+```
+
+2. 多个 SecurityFilterChain 的 securityMatcher 重叠导致绕过
+```java
+@Configuration
+@Order(1)  // 优先级高（值越小越优先）
+public class LowSecurityChain {
+    @Bean
+    public SecurityFilterChain lowChain(HttpSecurity http) throws Exception {
+        http.securityMatcher("/api/public/**")
+            .authorizeHttpRequests(auth -> auth.anyRequest().permitAll());  // 完全公开
+        return http.build();
+    }
+}
+
+@Configuration
+@Order(2)
+public class HighSecurityChain {
+    @Bean
+    public SecurityFilterChain highChain(HttpSecurity http) throws Exception {
+        http.securityMatcher("/api/**")  // 注意：/api/public/** 也匹配这个模式
+            .authorizeHttpRequests(auth -> auth.anyRequest().authenticated());
+        return http.build();
+    }
+}
+```
+这里因为 @Order(1) 的链先被检查，/api/public/some 请求先匹配 LowSecurityChain（.securityMatcher("/api/public/**") 匹配），从而被放行，不会走到高安全链。其实和我们讨论的第一种问题具有相似性。
+
+3. 配置里面的csrf是干什么用的？
+
+这个地方体现出spring security比shiro好的一点，spring security是提供内置的`csrf token`的。所以，聪明的你发现，下面这段代码，就是生成一个`csrf token`，存在一个前端 JS 可读的 Cookie 里面，然后由前端读取后放入请求头，这属于常见的 Cookie + Header CSRF 防护方案。
+
+>因此，这里必须设置 HttpOnly=false，因为前端 JavaScript 需要读取这个 Cookie，并把 token 放到请求头中；如果是 HttpOnly=true，JS 将无法读取。审计的时候，不要看到这个地方HttpOnly=false就觉得有问题。
+
+许多教学项目里面，这个地方是被`disable`的，那是因为那些前后端分离，且只教后端的项目，有些时候是没有前端代码的，而这种`csrf token`的校验是需要前端JS配置的。如果不关的话，用postman等端口测试工具测试，会通过不了校验的。但在生产环境下，这里还是要写出来的。
+
+
+```java
+            .csrf(csrf -> csrf
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse()) // JS 可读
+                .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())     // 将 CSRF Token 暴露到请求属性默认从请求头读取
+                .ignoringRequestMatchers("/api/public/**") // 公开 API 可忽略
+            )
+```
+究竟需不需要`csrf token`这个东西，大概是如下表所示的
+| 认证方式                         | 是否有 Cookie 传递凭证        | 建议 CSRF  | 理由                     |
+| ---------------------------- | ---------------------- | -------- | ---------------------- |
+| Session + Cookie（传统表单登录）     | 是                      | **必须开启** | 浏览器自动携带 Cookie，易受 CSRF |
+| Session + Cookie（SPA 前端）     | 是（`JSESSIONID` cookie） | **必须开启** | 同上                     |
+| JWT 存储在 Cookie 中（`httpOnly`） | 是                      | **必须开启** | Cookie 仍是凭证载体          |
+| JWT 存储在 `Authorization` 头部   | 否                      | 可以关闭     | 浏览器不会自动附加              |
+| OAuth2 使用 Cookie 存储 Session  | 是                      | **必须开启** | 凭证通过 Cookie 传递         |
+| OAuth2 使用 `Bearer Token` 头   | 否                      | 可以关闭     | 无 Cookie 凭证            |
+| API 认证（API Key、HMAC）         | 否                      | 可以关闭     | 无 Cookie 凭证            |
+
+但其实你发现，我们之前讨论过的一点是，现在其实更喜欢把维持登录状态的`token`放在HTTPONLY的cookie里面，因为放在localStorage里面，会有XSS风险。而XSS的严重程度，是比CSRF高很多的。
+那么通常来说，还是要开启csrf防护的，然后只对少数你不需要且符合安全要求的接口，或者那种开了csrf防护会登不上去的接口，像这样做`.ignoringRequestMatchers("")`，这是更合理的。
+
+补充一点是，其实防范CSRF的机制很多，比如浏览器层面的SameSite机制，Origin / Referer……不能因为已经有了比如说SameSite机制，就不适用`csrf token`，这个需要多重防护叠加。比较标准的实践是
+```
+Cookie 凭证 + CSRF Token + SameSite + 必要时来源校验 + 敏感操作二次验证或者二级密码
+```
+
+然后，实际情况下，不同新旧程度的项目，可能使用的认证方案不太一样，我们在做审计的时候，要根据项目之中使用的具体机制，看是否符合安全要求。毕竟，也不是说所有的项目都是处于最佳安全实践的状态下的。
+
+
 
 ### 3.9 接口安全
+
+
+#### 3.9.1 接口鉴权
+
+
 
 // todo
 
 ### 3.10 一些补充
 
-#### 3.10.1 RBAC
+#### 3.10.1 RBAC(Role-Based Access Control)
+
+
 
 
 #### 3.10.2 ABAC/ACL
