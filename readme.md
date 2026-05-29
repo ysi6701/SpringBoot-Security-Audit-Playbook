@@ -5049,9 +5049,299 @@ Cookie 凭证 + CSRF Token + SameSite + 必要时来源校验 + 敏感操作二�
 
 #### 3.9.1 接口鉴权
 
+之所以讨论这个话题，是因为最近看到一些JD中还是对接口鉴权是有需求的。
+
+当我刚开始看到接口鉴权的时候，我在想这个东西一定很高大上，嗯，鉴权，说不定还和什么密码学，零信任模型有关系，说不定还需要什么研究经历什么论文才能够上。
+
+不过好在，实际上没有那么复杂。接口鉴权其实回答两个问题，一是，你是谁，二是，你有没有权限访问这个接口，这个资源，这个操作。也就是我们通常所说的授权。
+
+更通俗一点是。小明同学登录了A网站，输入密码/扫码/短信验证，总之登录成功之后，我们证明了一件事，就是小明同学确实是合法用户，这个就是认证。
+
+然后小明同学开始查看自己的订单，自己查询自己的订单这个肯定是可以的，但是如果小明同学去查小红同学的订单，这个就不太合理了，就不应该同意了。这个就叫做授权。
+
+比如典型的接口鉴权失效，或者说没有进行合理的鉴权例子如下。只要提供一个合法地id，我们可以更新任何文章或者删除任何文章，不管它们是否属于我们。
+```java
+//controller层
+@PutMapping
+public Result<String> update(@RequestBody @Validated(Article.Update.class) Article article) {
+    articleService.update(article);
+    return Result.success();
+}
+
+@DeleteMapping
+public Result<String> delete(@NotNull final Integer id) {
+    articleService.delete(id);
+    return Result.success();
+}
+//service层
+@Override
+public void update(final Article article) {
+articleMapper.update(article);
+}
+
+@Override
+public void delete(final Integer id) {
+articleMapper.delete(id);
+}
+```
+
+那么常见的接口鉴权方案有哪些呢？
+
+首先是做身份认证，这个我们在上面讨论过身份验证的方案比如：
+- JWT/Bearer Token
+- Session + Cookie
+- OAuth2
+- HMAC
+- mTLS
+
+然后需要讨论的一个问题是，什么人有资格访问什么，使用什么接口。这个就是权限模型方面的问题。
+比如，你可以基于RBAC，基于ABAC。
+
+但是，这在一些时候，其实并不太够。
+
+**用户登录后调用接口场景**：常规的web场景下
+
+比如小明同学是用户，用户的权限是可以访问订单。听起来好像没有问题。但就像我们上面说的，其实小明只能够访问他自己的订单才对。
+
+因此这个地方其实应该还有要有一个对象级别的鉴权，方法级别的有些时候都还有点不够。
+
+怎么做对象级别的鉴权呢？
+
+这个东西就很简单了。核心思想就是，去数据库查询一下，看这个订单是否真的属于小明同学。
+
+实现上，最常见的就是
+
+```java
+public OrderDTO getOrderDetail(Long orderId, Long currentUserId) {
+    Order order = orderRepository.findById(orderId)
+        .orElseThrow(() -> new NotFoundException("订单不存在"));
+
+    if (!order.getUserId().equals(currentUserId)) {
+        throw new ForbiddenException("无权访问该订单");
+    }
+
+    return OrderDTO.from(order);
+}
+```
+或者直接这样查也行
+```java
+public OrderDTO getOrderDetail(Long orderId, Long currentUserId) {
+    Order order = orderRepository.findByIdAndUserId(orderId, currentUserId)
+        .orElseThrow(() -> new ForbiddenException("订单不存在或无权访问"));
+
+    return OrderDTO.from(order);
+}
+```
+也可以使用AOP或者注解来做。
+不过这种除非你有大规模的类似规则，否则不建议。一方面太隐式了，不好管理。另一方面，调式成本很高，复杂业务容易绕晕。
+
+然后spring security也提供了一些优雅的用法
+```java
+@PreAuthorize("@orderPermissionChecker.canView(#orderId, authentication)")
+public OrderDTO getOrder(@PathVariable Long orderId) {
+    return orderService.getOrder(orderId);
+}
+```
+然后再写一个Bean
+```java
+@Component
+public class OrderPermissionChecker {
+
+    @Autowired
+    private OrderRepository orderRepository;
+
+    public boolean canView(Long orderId, Authentication authentication) {
+        CustomUserPrincipal principal = (CustomUserPrincipal) authentication.getPrincipal();
+
+        if (principal.hasRole("ADMIN")) {
+            return true;
+        }
+
+        return orderRepository.existsByIdAndUserId(orderId, principal.getUserId());
+    }
+}
+```
+缺点就在于，会变得难读。考虑到一些自动化审计的场景，这个可能会卡自动化审计。对象级的校验，我感觉还是放在业务层比较好，代码直观，也给code review省事。
+
+上面大概就是用户登录后调用接口的场景下，接口鉴权大概在做的事情。比如一个典型的过程就是：
+```
+用户登录，验证账号密码->
+服务端签发 access token->
+客户端调用接口时带上 Bearer token->
+网关或服务端校验 token->
+解析用户身份和角色->
+执行权限判断->
+返回数据
+```
+
+**那开放平台第三方调用呢？**
+
+这个时候我们就要说到API Key这个东西。
+
+比如现有一个接口
+```http
+GET /api/weather?city=shanghai
+```
+但是我只想提供给我的用户使用，那么这个时候，我给对方一个凭证(api key)，对方在调用这个接口的时候，在Header里面带上这个key（不要带在查询参数里面，容易被日志，浏览器历史，或者代理，监控，中间件等记录下来）。我拿到请求之后，把这个key拿出来，和数据库里面对照一下，看是不是合法的key，是不是对应weather这个应用，有没有过期……都通过后允许使用这个接口。
+
+那么像这样的东西，有一个要求就是，最好不要那么容易被伪造，被窃取。不然，A网站提供的API key都长这个样`A-key-XXXXX`，那我就可以提供猜测或者遍历的方式去推测合法的key，不付钱地去使用A网站提供的服务。
+
+再比如一个并不算API Key，但是逻辑上很贴切的案例：比如某车企，现在
+
+因此通常来说API Key要是一个高随机的字符串比如`sk_8Jf93kLmQa72Zx...`。
+
+简单的流程比如像这个样子
+```java
+public class ApiKeyAuthFilter extends OncePerRequestFilter {
+
+    private final ApiKeyService apiKeyService;
+
+    public ApiKeyAuthFilter(ApiKeyService apiKeyService) {
+        this.apiKeyService = apiKeyService;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain filterChain)
+            throws ServletException, IOException {
+
+        String apiKey = request.getHeader("X-API-Key");
+        if (apiKey == null || apiKey.isBlank()) {
+            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            response.getWriter().write("Missing API Key");
+            return;
+        }
+
+        ApiClient client = apiKeyService.validate(apiKey);
+        if (client == null) {
+            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            response.getWriter().write("Invalid API Key");
+            return;
+        }
+
+        request.setAttribute("apiClient", client);
+        filterChain.doFilter(request, response);
+    }
+}
+```
+```java
+@Service
+public class ApiKeyService {
+
+    @Autowired
+    private ApiClientRepository repository;
+
+    public ApiClient validate(String apiKey) {
+        ApiClient client = repository.findByApiKey(apiKey);
+        if (client == null) {
+            return null;
+        }
+        if (!client.isEnabled()) {
+            return null;
+        }
+        if (client.getExpireTime() != null && client.getExpireTime().isBefore(LocalDateTime.now())) {
+            return null;
+        }
+        return client;
+    }
+}
+```
+
+但其实我们发现，这个地方有一个问题，就是api key很多时候，它是长期不变的。在上面的验证之中，很明显的是，我们只验证了api key合法性，但是没有验证api key的归属。比如是不是购买这个api key用户正在使用它？
+
+产生的风险就会是，这种api key就像一张没有密码也不记名的公交卡，谁拿到了，都能够刷它做地铁。然后在一些服务使用方，编码不规范的情况下，还容易把这个key给硬编码。
+
+总的来说，单独使用api key安全性十分有限，只适用于一些对于安全要求比较低的场景。
 
 
-// todo
+❓ 对于一些开放的第三方平台现在是怎么做的呢？
+
+一些典型的实践是
+```
+API Key + Secret + HMAC
+```
+
+>HMAC 可以理解成一种基于共享密钥的消息认证方式，常用来对请求做签名，保证请求没有被篡改。进一步理解就是，HMAC是JWT可以选择的一种实现算法。
+
+这个实践我们需要分两种情况讨论：
+
+1. secret只负责签名
+
+即，API接口提供方保存一个secret，当给用户颁发`api key`时，这样`signature = HMAC(secret, method + path + body + timestamp + nonce)`，实际上颁发的是一个签名。
+
+如果只是平台自己持有`secret`，而用户手里只有一个`api key`，那么服务端本质上只能校验这个`key`是否是自己签发的、是否还有效，而不能据此证明这次请求一定是`api key`的合法持有者本人发起的。
+
+
+这样做绝对安全嘛？能不能防我们上面所的问题？
+
+——能够防一部分，但是并不是全部。
+
+首先，我们来看签名的好处在于什么，主要是防篡改，防伪造。于是在你的`secret`合乎安全规范时，至少解决了一个问题，那就是，我想去通过猜测/遍历的方式去伪造一个合法的`api key`，not so easy，资源被盗用的风险降低了。
+
+>这个和早期的一些软件被盗用也是具有一定的相似之处，假设这个签名算法不够安全，或者`secret`不符合安全规范，比如直接打包到本地的软件里面，虽说加壳了，但也有可能被逆向出来或者hook出来，这样就可以利用`secret`去伪造一个合法的`api key`了。所以，理论来说，`secret`还是不要离开后端服务器比较好。
+
+但，你发现没有有什么问题不能够解决呢？比如像我们的钞票，其实防伪防篡改做的很好，但是不妨碍，我在地上捡个钱，或者去偷个钱，然后把它用出去。也就是说还是没有身份上的绑定。
+
+一旦 API Key 或 Secret 泄露，攻击者仍然可以冒充合法调用方发起请求；如果再缺少 timestamp、nonce 这类机制，请求还可能被重放。
+
+`API Key + Secret + HMAC`的实践下，很多可能最会从降低`api key`的泄露的角度去防护，但是很多时候并非某种意义上算法上的闭环的防止。
+
+具体方案可能是，这个`api key`，平台在生成之后，给用户看过一次之后，就销毁掉，数据库里面不会存它的原文，会像密码一样存哈希值。
+
+再比如推荐再https的情况之下使用……
+
+这些操作就像，下雨了，我给你多带一些帽子，祈祷雨水不要打湿所有的帽子。而不是给你一把伞，或者让你去早一条封闭式回廊。
+
+这里面存在的一种隐藏意思是`It is the user's responsibility to protect the API key`，所以很多平台会有类似，提醒用户不要泄露自己的`api key`，要好好保护。嗯，这种不泄露其实不止是，不要给别人看，不要在网上传播。面对那种企业用户，也在于，比如你不要硬编码，或者用不安全的保存，传输方式使用你的`api key`。
+
+所以，为什么没有那么安全。因为在这种使用场景之下，设计的目的就没有想让它有那么安全。
+
+
+2. secret不只负责签名
+
+上在面的案例里面，我们会觉得非常不美妙，你这不能够验证身份，这不是欺负老实人嘛。这这这……怎么听好像都不符合安全的美学啊！
+
+那我们来看，如果`secret`不只负责签名。另一种更完整一点的方案，是平台在发放`api key`的同时，再给用户分配一个单独的`secret`。
+
+后面用户调用 API 时，不只是把`api key`带上，而是还要用这个`secret`对请求内容做一次签名，
+```
+signature = HMAC(secret, method + path + body + timestamp + nonce + u……)
+```
+总之把能够认证身份的东西搞里头。
+
+然后厂商拿到这个签名后，就用服务器上保存的`secret`做一个验签，确定确实是持有`secret`的合法用户的请求，允许调用。
+
+这听起来很美妙的样子。
+
+在不考虑用户会不会弄丢，泄露自己的`secret`的情况。我们来分析这个方案还需要做什么事情来保证安全。
+
+这……你既然要让用户算签名，嗯，也行，也许用户本身就是开发软件的吧，或者想办法配备一下。但既然如此，算法得公开统一吧，不然用户怎么算，大家根本没法正确接入。
+
+而在这种前提之下，每个用户得`secret`就不能统一了吧？不然一个合法的用户，可以拿着一个`secret`去不合法地重放，伪造，使用其他用户地`api key`，这就不合理了吧。
+
+既然每个用户的`secret`不太一样，那是不是得用一个专门得数据库表来存？当时比如根据用户id来对着查，找到对应得`secret`进行验证。
+
+先不谈那种被高频率调用的api这样搞的开销问题。另一个很大的问题是，`secret`这种机密的东西，总不能随便放着吧？管理上会有点麻烦。
+
+因此，很多情况下一些API提供方还是只会提供`api key`，因为如果给用户提供`secret`的话，系统会变重很多。
+
+3. 来点非对称加密？比如RSA/ECDSA
+
+其实和2是一样的情况，安全是一个问题，有没有必要这么安全又是另一个问题。
+
+一方面，非对称加密的开销会更大点，另一方面，证书的颁发和管理又是另一个问题。
+
+这个地方，之后有时间再详细讨论吧。
+
+**微服务之间调用场景**
+
+相比上面两个相对简单的场景，更加复杂的其实是微服务框架下的场景。这个时候关注的是，这个调用方服务到底是不是合法服务、有没有权限调这个接口、请求有没有被篡改、能不能被重放。
+
+
+//todo
+
+
 
 ### 3.10 访问控制策略
 
@@ -5388,3 +5678,5 @@ ACL 的优点是直观、简单，适合资源数量较少、权限关系相对�
 
 
 #### 3.10.4 多租户权限
+
+
