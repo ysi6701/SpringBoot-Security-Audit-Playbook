@@ -2,7 +2,9 @@
 
 ## 1. 背景与说明
 
-在学习 Java / SpringBoot 代码审计的过程中，我尝试从简单到复杂，对多个开源项目进行了逐步审计练习，并整理成了一系列审计报告。如果你感兴趣，也可以在我的主页中查看相关内容。
+在学习 Java / SpringBoot 代码审计的过程中，我尝试从简单到复杂，对多个开源项目进行了逐步审计练习，并整理成了一系列审计报告。
+
+**[手工审计报告与归档](reports/)** · [图书管理系统](reports/library-management-system/) · [BigEvent](reports/big-event/) · [Blog](reports/blog/) · [苍穹外卖](reports/sky-take-out/)
 
 这些项目覆盖了不同的业务复杂度与安全场景，例如：
 
